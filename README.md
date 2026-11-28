@@ -1,2 +1,55 @@
-# multi-agent-lounge
-2D Pixel-Art Multi-Agent Lounge &amp; Live Hive Companion — interactive AI huddles, live team chat, and Obsidian export.
+# Multi-Agent Lounge
+
+A lightweight **2D Pixel-Art Multi-Agent Lounge & Live Hive Companion** built with **React 19, Vite, HTML5 Canvas (A\* pathfinding), and Express**.
+
+It combines two workflows in one browser app:
+1. **Huddle Mode (Talk & Decide First):** Watch customizable AI personas gather around a cozy 16-bit pixel lounge to brainstorm features, run a **CSP109 / Thesis Defense Mock Panel**, or study together—powered by **Gemini API**, **Local Ollama**, or built-in **Zero-Key Demo Mode** with automatic fallback.
+2. **Live Hive Floor Mode (Watch Real Coding Agents):** Connects read-only to your local **Munder Difflin** hive (`fleet.json`, `tasks.json`, `agents/*/inbox`) to visualize your real coding team (`working` / `idle` / `sleeping`), stream inter-agent messages as live Team Chat + pixel speech bubbles, and dispatch new huddle plans directly to `god/inbox/`.
+
+---
+
+## Features
+- **2D Pixel Lounge Engine:** Custom 16-bit cozy studio/café tilemap, A\* obstacle-avoiding pathfinding, walking & speaking animations, floating pixel speech bubbles, and click-to-edit avatars.
+- **Built-In Presets:**
+  - *Creative Dev Lounge* (Product Manager, Backend Architect, Frontend/UX, QA Critic)
+  - *CSP109 Defense Panel* (Panel Chair, Database/3NF Critic, UI/UX Panelist, Security Panelist)
+  - *CS Study Café* (Concept Explainer, Quiz Master, Real-World Example Builder)
+- **Pluggable AI Router + Auto-Fallback:** Gemini API → Local Ollama → Zero-Key Demo Mode so quota limits never freeze the room.
+- **Obsidian Integration:** One-click **Export to Obsidian** saves a formatted YAML-frontmatter Markdown summary + transcript directly into your vault's `00-Inbox/` (or downloads `.md` if no local vault is configured).
+- **Audio Controls:** Toggleable Web Audio retro dialogue SFX and browser Web Speech TTS voices.
+
+---
+
+## Quick Start
+
+```powershell
+npm install
+copy .env.example .env
+npm run dev
+```
+
+Open the Vite URL printed in your terminal (default `http://localhost:5175`).
+
+### Environment Variables (`.env`)
+`.env` is git-ignored so your keys never reach GitHub.
+
+| Variable | Description | Default |
+| --- | --- | --- |
+| `PORT` | Express API port | `4175` |
+| `GEMINI_API_KEY` | Optional Gemini API key (leave blank for Demo Mode) | *(empty)* |
+| `GEMINI_MODEL` | Gemini model ID | `gemini-2.5-flash` |
+| `OLLAMA_URL` | Optional local Ollama endpoint | `http://127.0.0.1:11434` |
+| `OLLAMA_MODEL` | Local Ollama model name | `llama3.2` |
+| `HIVE_ROOT` | Path to local Munder Difflin `hive` folder | *(optional)* |
+| `OBSIDIAN_VAULT_PATH` | Path to local Obsidian vault for direct export | *(optional)* |
+
+---
+
+## Scripts
+- `npm run dev` — Starts both the Express API (`4175`) and Vite frontend (`5175`)
+- `npm run lint` — Runs ESLint across `src/` and `server/`
+- `npm run build` — Builds the production frontend into `dist/`
+- `npm start` — Serves the built production app + API from Express
+
+## License
+MIT
