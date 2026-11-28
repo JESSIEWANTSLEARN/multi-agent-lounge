@@ -25,19 +25,19 @@ function createActor(bot, idx) {
 export function LoungeCanvas({
   bots,
   mode,
-  activeBubble,
-  thinkingBotId,
+  activeBubbles,
+  thinkingBotIds,
   selectedBotId,
   gatherSignal,
   onSelectBot,
 }) {
   const canvasRef = useRef(null);
   const actorsRef = useRef([]);
-  const propsRef = useRef({ activeBubble, thinkingBotId, selectedBotId, mode });
+  const propsRef = useRef({ activeBubbles, thinkingBotIds, selectedBotId, mode });
 
   useEffect(() => {
-    propsRef.current = { activeBubble, thinkingBotId, selectedBotId, mode };
-  }, [activeBubble, thinkingBotId, selectedBotId, mode]);
+    propsRef.current = { activeBubbles, thinkingBotIds, selectedBotId, mode };
+  }, [activeBubbles, thinkingBotIds, selectedBotId, mode]);
 
   // Sync roster changes cleanly while keeping smooth positions for existing bots
   useEffect(() => {
@@ -58,9 +58,9 @@ export function LoungeCanvas({
     });
   }, [bots]);
 
-  // Move Live Hive agents to workstations when working, or lounge spots when idle
+  // Move Live Hive / Coding Team agents to workstations when working, or lounge spots when idle
   useEffect(() => {
-    if (mode !== 'hive') return;
+    if (mode !== 'hive' && mode !== 'coder') return;
     actorsRef.current.forEach((actor, idx) => {
       const targetKey =
         actor.status === 'working'
@@ -99,12 +99,14 @@ export function LoungeCanvas({
       lastTime = now;
       tick += 1;
 
-      const { activeBubble: bubble, thinkingBotId: thinking, selectedBotId: selected, mode: curMode } =
+      const { activeBubbles: bubbles, thinkingBotIds: thinkingIds, selectedBotId: selected, mode: curMode } =
         propsRef.current;
+      const bubbleIds = new Set((bubbles || []).map((b) => b.botId));
+      const thinkingSet = new Set(thinkingIds || []);
 
       // Update bot positions along A* paths and gentle idle wandering
       for (const actor of actorsRef.current) {
-        const busyTalking = bubble?.botId === actor.id || thinking === actor.id;
+        const busyTalking = bubbleIds.has(actor.id) || thinkingSet.has(actor.id) || actor.status === 'working';
         if (actor.path && actor.path.length > 0) {
           const next = actor.path[0];
           const dx = next.x - actor.x;
@@ -141,8 +143,8 @@ export function LoungeCanvas({
           renderLoungeFrame(ctx, {
             tick,
             bots: actorsRef.current,
-            activeBubble: bubble,
-            thinkingBotId: thinking,
+            activeBubbles: bubbles || [],
+            thinkingBotIds: thinkingIds || [],
             selectedBotId: selected,
           });
         }

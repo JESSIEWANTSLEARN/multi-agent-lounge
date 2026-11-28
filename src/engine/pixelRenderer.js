@@ -291,34 +291,36 @@ function overlapArea(ax, ay, aw, ah, bx, by, bw, bh) {
   return ox * oy;
 }
 
-function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick = 0, allBots = []) {
+function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick = 0, allBots = [], placedBubbles = [], compact = false) {
   const px = bot.x * TILE_SIZE + TILE_SIZE / 2;
   const py = bot.y * TILE_SIZE - 16;
 
-  ctx.font = '600 10.5px Inter, system-ui, sans-serif';
+  ctx.font = compact ? '600 9.5px Inter, system-ui, sans-serif' : '600 10.5px Inter, system-ui, sans-serif';
   const displayText = isThinking
-    ? `thinking${'.'.repeat((Math.floor(tick / 14) % 3) + 1)}`
+    ? `${text || 'thinking'}${'.'.repeat((Math.floor(tick / 14) % 3) + 1)}`
     : text;
 
-  const lines = wrapLines(ctx, displayText, 205, 4);
-  const lineH = 13.5;
-  const padX = 10;
-  const padY = 6;
-  const widest = Math.max(...lines.map((l) => ctx.measureText(l).width), 62);
+  const lines = wrapLines(ctx, displayText, compact ? 156 : 205, compact ? 3 : 4);
+  const lineH = compact ? 12 : 13.5;
+  const padX = compact ? 8 : 10;
+  const padY = compact ? 5 : 6;
+  const widest = Math.max(...lines.map((l) => ctx.measureText(l).width), 58);
   const bw = widest + padX * 2;
   const bh = lines.length * lineH + padY * 2;
 
-  const clampX = (x) => Math.max(10, Math.min(CANVAS_WIDTH - bw - 10, x));
+  const clampX = (x) => Math.max(8, Math.min(CANVAS_WIDTH - bw - 8, x));
   const aboveY = Math.max(8, py - bh - 10);
   const belowY = Math.min(CANVAS_HEIGHT - bh - 10, bot.y * TILE_SIZE + TILE_SIZE + 26);
 
-  // Pick a bubble anchor that minimizes overlapping other bots' heads/nametags
+  // Pick a bubble anchor that minimizes overlapping other bots AND already-placed bubbles
   const others = allBots.filter((b) => b.id !== bot.id);
   const candidates = [
     { x: clampX(px - bw / 2), y: aboveY, tailBottom: true },
-    { x: clampX(px - 22), y: aboveY, tailBottom: true },
-    { x: clampX(px - bw + 22), y: aboveY, tailBottom: true },
+    { x: clampX(px - 20), y: aboveY, tailBottom: true },
+    { x: clampX(px - bw + 20), y: aboveY, tailBottom: true },
     { x: clampX(px - bw / 2), y: belowY, tailBottom: false },
+    { x: clampX(px - 20), y: belowY, tailBottom: false },
+    { x: clampX(px - bw + 20), y: belowY, tailBottom: false },
   ];
 
   let best = candidates[0];
@@ -330,7 +332,9 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
       const oy = o.y * TILE_SIZE - 18;
       score += overlapArea(cand.x, cand.y, bw, bh, ox, oy, TILE_SIZE + 12, TILE_SIZE + 38);
     }
-    // Mild preference for above-head centered bubble when overlap is tied
+    for (const pb of placedBubbles) {
+      score += overlapArea(cand.x, cand.y, bw, bh, pb.x - 4, pb.y - 4, pb.w + 8, pb.h + 8) * 3.5;
+    }
     if (!cand.tailBottom) score += 250;
     score += Math.abs(cand.x + bw / 2 - px) * 0.25;
     if (score < bestScore) {
@@ -341,6 +345,7 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
 
   const bx = best.x;
   const by = best.y;
+  placedBubbles.push({ x: bx, y: by, w: bw, h: bh });
 
   // Drop shadow
   drawRect(ctx, bx + 2, by + 3, bw, bh, 'rgba(0, 0, 0, 0.35)');
@@ -377,21 +382,41 @@ export function renderLoungeFrame(ctx, state) {
   ctx.imageSmoothingEnabled = false;
   drawRoomBackground(ctx, state.tick);
 
+  const thinkingSet = new Set(state.thinkingBotIds || []);
+  const bubblesList = Array.isArray(state.activeBubbles)
+    ? state.activeBubbles
+    : state.activeBubble
+      ? [state.activeBubble]
+      : [];
+  const bubbleByBotId = new Map(bubblesList.map((b) => [b.botId, b]));
+
   // Depth-sort bots by Y so characters in front overlap characters behind
   const sorted = [...state.bots].sort((a, b) => a.y - b.y);
   for (const bot of sorted) {
-    const isSpeaking = state.activeBubble && state.activeBubble.botId === bot.id;
-    const isThinking = state.thinkingBotId === bot.id;
+    const isSpeaking = bubbleByBotId.has(bot.id);
+    const isThinking = thinkingSet.has(bot.id) || bot.status === 'working';
     const isSelected = state.selectedBotId === bot.id;
     drawPixelBot(ctx, bot, state.tick, isSpeaking, isThinking, isSelected);
   }
 
   // Draw bubbles on top of all characters so nothing clips them
+  const placedBubbles = [];
+  const totalVisibleBubbles = sorted.filter(
+    (b) => thinkingSet.has(b.id) || b.status === 'working' || bubbleByBotId.has(b.id)
+  ).length;
+  const compact = totalVisibleBubbles > 1;
+
   for (const bot of sorted) {
-    if (state.thinkingBotId === bot.id) {
-      drawSpeechBubble(ctx, bot, '', bot.color, true, state.tick, sorted);
-    } else if (state.activeBubble && state.activeBubble.botId === bot.id && state.activeBubble.text) {
-      drawSpeechBubble(ctx, bot, state.activeBubble.text, bot.color, false, state.tick, sorted);
+    if (thinkingSet.has(bot.id)) {
+      drawSpeechBubble(ctx, bot, 'thinking', bot.color, true, state.tick, sorted, placedBubbles, compact);
+    } else if (bot.status === 'working') {
+      const toolLabel = bot.lastTool ? `coding: ${bot.lastTool}` : 'coding';
+      drawSpeechBubble(ctx, bot, toolLabel, '#fbbf24', true, state.tick, sorted, placedBubbles, compact);
+    } else {
+      const bubble = bubbleByBotId.get(bot.id);
+      if (bubble?.text) {
+        drawSpeechBubble(ctx, bot, bubble.text, bot.color, false, state.tick, sorted, placedBubbles, compact);
+      }
     }
   }
 }

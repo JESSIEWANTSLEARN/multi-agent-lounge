@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { AGY_MODEL_CHOICES, buildObsidianNote, generateBotTurn, resolveAgyBinary } from './aiRouter.js';
 import { dispatchPlanToHive, exportNoteToObsidian, readHiveSnapshot } from './hiveBridge.js';
+import { CodingTeamManager } from './agentRunner.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = Number(process.env.PORT || 4175);
+const codingTeam = new CodingTeamManager(process.env);
 
 app.use(express.json({ limit: '1mb' }));
 
@@ -27,9 +29,55 @@ app.get('/api/config', (_req, res) => {
     ollamaModel: process.env.OLLAMA_MODEL || 'llama3.2',
     hiveAvailable: Boolean(hiveRoot && fs.existsSync(hiveRoot)),
     hiveRoot,
+    projectRoot: codingTeam.config.projectRoot,
     obsidianAvailable: Boolean(obsidianVaultPath && fs.existsSync(obsidianVaultPath)),
     obsidianVaultPath,
   });
+});
+
+app.post('/api/chat/parallel', async (req, res) => {
+  try {
+    const { speakers, bots, messages, topic, presetId, presetName, preferredProvider, agyModel } = req.body ?? {};
+    if (!Array.isArray(speakers) || speakers.length === 0 || !Array.isArray(bots)) {
+      res.status(400).json({ error: 'speakers and bots arrays are required' });
+      return;
+    }
+
+    const targets = speakers.slice(0, 6);
+    const settled = await Promise.allSettled(
+      targets.map(async (speaker) => {
+        const result = await generateBotTurn({
+          speaker,
+          bots,
+          messages: Array.isArray(messages) ? messages : [],
+          topic: typeof topic === 'string' ? topic : 'General Brainstorm',
+          presetId: typeof presetId === 'string' ? presetId : 'creative-lounge',
+          presetName: typeof presetName === 'string' ? presetName : 'Creative Dev Lounge',
+          preferredProvider: typeof preferredProvider === 'string' ? preferredProvider : 'auto',
+          agyModel: typeof agyModel === 'string' ? agyModel : undefined,
+          huddleRunning: false,
+          env: process.env,
+        });
+        return { speaker, ...result };
+      })
+    );
+
+    const replies = [];
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        replies.push(item.value);
+      }
+    }
+
+    if (replies.length === 0) {
+      res.status(500).json({ error: 'All parallel agent replies failed.' });
+      return;
+    }
+
+    res.json({ replies });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Parallel generation failed' });
+  }
 });
 
 app.post('/api/chat/turn', async (req, res) => {
@@ -57,6 +105,93 @@ app.post('/api/chat/turn', async (req, res) => {
     res.json(result);
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Turn generation failed' });
+  }
+});
+
+app.get('/api/coder/snapshot', async (_req, res) => {
+  try {
+    const snapshot = await codingTeam.getSnapshot();
+    res.json(snapshot);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load coding team snapshot' });
+  }
+});
+
+app.post('/api/coder/config', (req, res) => {
+  try {
+    const { projectRoot, executionMode, model } = req.body ?? {};
+    const config = codingTeam.updateConfig({ projectRoot, executionMode, model });
+    res.json({ ok: true, config });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid workspace config' });
+  }
+});
+
+app.post('/api/coder/agents/:id/run', (req, res) => {
+  try {
+    const { bot, bots, title, prompt, reuseSession = true } = req.body ?? {};
+    const targetBot = bot?.id ? bot : { id: req.params.id, name: req.params.id, role: 'Coding Agent' };
+    const result = codingTeam.startAgentTask({
+      bot: targetBot,
+      bots: Array.isArray(bots) ? bots : [],
+      title,
+      prompt,
+      reuseSession: Boolean(reuseSession),
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to launch agent task' });
+  }
+});
+
+app.post('/api/coder/agents/:id/stop', (req, res) => {
+  const result = codingTeam.stopAgent(req.params.id);
+  res.json({ ok: true, ...result });
+});
+
+app.post('/api/coder/agents/:id/reset', (req, res) => {
+  try {
+    const result = codingTeam.resetSession(req.params.id);
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to reset session' });
+  }
+});
+
+app.post('/api/coder/dispatch-all', (req, res) => {
+  try {
+    const { bots, objective } = req.body ?? {};
+    const result = codingTeam.dispatchParallelTeam({ bots, objective });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Parallel dispatch failed' });
+  }
+});
+
+app.post('/api/coder/messages', (req, res) => {
+  try {
+    const { fromId, fromName, toBot, bots, subject, body, autoWake = true } = req.body ?? {};
+    const result = codingTeam.sendMessage({
+      fromId,
+      fromName,
+      toBot,
+      bots: Array.isArray(bots) ? bots : [],
+      subject,
+      body,
+      autoWake: Boolean(autoWake),
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to send inbox message' });
+  }
+});
+
+app.delete('/api/coder/tasks/:taskId', (req, res) => {
+  try {
+    const removed = codingTeam.deleteTask(req.params.taskId);
+    res.json({ ok: removed });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to remove task' });
   }
 });
 

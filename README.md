@@ -2,9 +2,10 @@
 
 A lightweight **2D Pixel-Art Multi-Agent Lounge & Live Hive Companion** built with **React 19, Vite, HTML5 Canvas (A\* pathfinding), and Express**.
 
-It combines two workflows in one browser app:
-1. **Huddle Mode (Talk & Decide First):** Watch customizable AI personas gather around a cozy 16-bit pixel lounge to brainstorm features, run a **CSP109 / Thesis Defense Mock Panel**, or study together—powered by your signed-in **Antigravity CLI (`agy`)**, **Gemini API**, **Local Ollama**, or built-in **Zero-Key Demo Mode** with automatic fallback.
-2. **Live Hive Floor Mode (Watch Real Coding Agents):** Connects read-only to your local **Munder Difflin** hive (`fleet.json`, `tasks.json`, `agents/*/inbox`) to visualize your real coding team (`working` / `idle` / `sleeping`), stream inter-agent messages as live Team Chat + pixel speech bubbles, and dispatch new huddle plans directly to `god/inbox/`.
+It combines three workflows in one browser app:
+1. **Huddle Mode (Talk & Decide First):** Watch customizable AI personas gather around a cozy 16-bit pixel lounge to brainstorm features, run a **CSP109 / Thesis Defense Mock Panel**, or study together — with **Single (`1 Bot`)**, **All · Relay**, and **All · Parallel (`@all`)** simultaneous speech bubbles powered by your signed-in **Antigravity CLI (`agy`)**, **Gemini API**, **Local Ollama**, or built-in **Zero-Key Demo Mode**.
+2. **Coding Team Mode (Built-In Concurrent `agy` Coding Floor):** Point your agents at any local coding repository (`PROJECT_ROOT`), launch all 4 agents **concurrently in parallel** (with persistent per-agent `conversation_id` memory), watch pixel avatars walk to glowing workstations as they edit/review files, inspect **live streaming terminal logs**, manage a Kanban task board, and route file-based **inbox/outbox** messages (`.lounge-hive/`).
+3. **External Hive Mode (Watch Standalone Munder Difflin):** Connects read-only + dispatch to an external **Munder Difflin** hive (`fleet.json`, `tasks.json`, `agents/*/inbox`).
 
 ---
 
@@ -42,6 +43,7 @@ Open the Vite URL printed in your terminal (default `http://localhost:5175`).
 | `GEMINI_MODEL` | Gemini model ID | `gemini-2.5-flash` |
 | `OLLAMA_URL` | Optional local Ollama endpoint | `http://127.0.0.1:11434` |
 | `OLLAMA_MODEL` | Local Ollama model name | `llama3.2` |
+| `PROJECT_ROOT` | Default target coding repo for built-in **Coding Team** mode | *(current repo)* |
 | `HIVE_ROOT` | Path to local Munder Difflin `hive` folder | *(optional)* |
 | `OBSIDIAN_VAULT_PATH` | Path to local Obsidian vault for direct export | *(optional)* |
 
