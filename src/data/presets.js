@@ -190,7 +190,7 @@ export function selectNextSpeaker({ bots, messages, lastSpeakerId }) {
 
   const recentCounts = new Map(candidates.map((b) => [b.id, 0]));
   for (const m of messages.slice(-8)) {
-    if (recentCounts.has(m.senderId)) {
+    if (m.provider !== 'system' && recentCounts.has(m.senderId)) {
       recentCounts.set(m.senderId, recentCounts.get(m.senderId) + 1);
     }
   }

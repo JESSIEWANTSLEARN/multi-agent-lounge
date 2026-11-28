@@ -34,7 +34,8 @@ app.get('/api/config', (_req, res) => {
 
 app.post('/api/chat/turn', async (req, res) => {
   try {
-    const { speaker, bots, messages, topic, presetId, presetName, preferredProvider, agyModel } = req.body ?? {};
+    const { speaker, bots, messages, topic, presetId, presetName, preferredProvider, agyModel, huddleRunning } =
+      req.body ?? {};
     if (!speaker?.id || !speaker?.name || !Array.isArray(bots)) {
       res.status(400).json({ error: 'speaker and bots array are required' });
       return;
@@ -49,6 +50,7 @@ app.post('/api/chat/turn', async (req, res) => {
       presetName: typeof presetName === 'string' ? presetName : 'Creative Dev Lounge',
       preferredProvider: typeof preferredProvider === 'string' ? preferredProvider : 'auto',
       agyModel: typeof agyModel === 'string' ? agyModel : undefined,
+      huddleRunning: Boolean(huddleRunning),
       env: process.env,
     });
 

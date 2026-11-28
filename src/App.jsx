@@ -87,6 +87,7 @@ export default function App() {
 
   const chatEndRef = useRef(null);
   const turnInFlightRef = useRef(false);
+  const pendingUserReplyRef = useRef(false);
   const lastSpeakerRef = useRef('nova');
   const messagesRef = useRef(messages);
   const botsRef = useRef(bots);
@@ -151,7 +152,7 @@ export default function App() {
   // Auto-scroll chat log
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, hiveData?.messages?.length, mode]);
+  }, [messages.length, hiveData?.messages?.length, thinkingBotId, mode]);
 
   const activePreset = useMemo(
     () => ROOM_PRESETS.find((p) => p.id === presetId) || ROOM_PRESETS[0],
@@ -215,6 +216,7 @@ export default function App() {
           presetName: activePreset.name,
           preferredProvider: providerPref,
           agyModel,
+          huddleRunning: isRunning,
         }),
       });
       const data = await res.json();
@@ -246,8 +248,14 @@ export default function App() {
     } finally {
       setThinkingBotId(null);
       turnInFlightRef.current = false;
+      if (pendingUserReplyRef.current) {
+        pendingUserReplyRef.current = false;
+        setTimeout(() => {
+          void runNextTurn();
+        }, 120);
+      }
     }
-  }, [mode, topic, presetId, activePreset.name, providerPref, agyModel, sfxEnabled, ttsEnabled, showToast]);
+  }, [mode, topic, presetId, activePreset.name, providerPref, agyModel, isRunning, sfxEnabled, ttsEnabled, showToast]);
 
   // Autonomous conversation loop when Play is active
   useEffect(() => {
@@ -349,10 +357,14 @@ export default function App() {
     lastSpeakerRef.current = 'human';
     setGatherSignal((n) => n + 1);
 
-    // Trigger an immediate bot response to the user's message
-    setTimeout(() => {
-      void runNextTurn();
-    }, 250);
+    // Trigger an immediate bot response (or queue one if a bot is already mid-reply)
+    if (turnInFlightRef.current) {
+      pendingUserReplyRef.current = true;
+    } else {
+      setTimeout(() => {
+        void runNextTurn();
+      }, 200);
+    }
   };
 
   const handleExportObsidian = async () => {
@@ -442,6 +454,10 @@ export default function App() {
   };
 
   const visibleBots = mode === 'hive' ? hiveBots : bots;
+  const thinkingBot = useMemo(
+    () => bots.find((b) => b.id === thinkingBotId) || null,
+    [bots, thinkingBotId]
+  );
 
   return (
     <div className="app-shell">
@@ -750,31 +766,49 @@ export default function App() {
 
           <div className="feed-scroll">
             {mode === 'huddle' ? (
-              messages.map((m) => (
-                <article
-                  key={m.id}
-                  className={`chat-item ${m.senderType === 'user' ? 'from-user' : ''} ${
-                    m.senderType === 'system' ? 'from-system' : ''
-                  }`}
-                >
-                  <div className="chat-avatar" style={{ background: m.color || '#64748b' }}>
-                    {m.senderName.slice(0, 1).toUpperCase()}
-                  </div>
-                  <div className="chat-body">
-                    <div className="chat-meta">
-                      <span className="chat-name" style={{ color: m.color }}>
-                        {m.senderName}
-                      </span>
-                      <span className="chat-role">{m.senderRole}</span>
-                      <span className="chat-time">{m.time}</span>
+              <>
+                {messages.map((m) => (
+                  <article
+                    key={m.id}
+                    className={`chat-item ${m.senderType === 'user' ? 'from-user' : ''} ${
+                      m.senderType === 'system' ? 'from-system' : ''
+                    }`}
+                  >
+                    <div className="chat-avatar" style={{ background: m.color || '#64748b' }}>
+                      {m.senderName.slice(0, 1).toUpperCase()}
                     </div>
-                    <p className="chat-text">{m.text}</p>
-                    {m.provider && m.senderType === 'bot' && (
-                      <span className="provider-chip">{m.provider}</span>
-                    )}
-                  </div>
-                </article>
-              ))
+                    <div className="chat-body">
+                      <div className="chat-meta">
+                        <span className="chat-name" style={{ color: m.color }}>
+                          {m.senderName}
+                        </span>
+                        <span className="chat-role">{m.senderRole}</span>
+                        <span className="chat-time">{m.time}</span>
+                      </div>
+                      <p className="chat-text">{m.text}</p>
+                      {m.provider && m.senderType === 'bot' && (
+                        <span className="provider-chip">{m.provider}</span>
+                      )}
+                    </div>
+                  </article>
+                ))}
+                {thinkingBot && (
+                  <article className="chat-item thinking-item" aria-live="polite">
+                    <div className="chat-avatar" style={{ background: thinkingBot.color }}>
+                      {thinkingBot.name.slice(0, 1).toUpperCase()}
+                    </div>
+                    <div className="chat-body">
+                      <div className="chat-meta">
+                        <span className="chat-name" style={{ color: thinkingBot.color }}>
+                          {thinkingBot.name}
+                        </span>
+                        <span className="chat-role">{thinkingBot.role}</span>
+                      </div>
+                      <p className="thinking-text">Thinking via {providerPref === 'demo' ? 'Demo Mode' : 'Antigravity'}…</p>
+                    </div>
+                  </article>
+                )}
+              </>
             ) : hiveTab === 'chat' ? (
               (hiveData?.messages || []).length > 0 ? (
                 hiveData.messages.map((m) => (

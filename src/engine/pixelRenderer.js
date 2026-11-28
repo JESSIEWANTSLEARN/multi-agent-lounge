@@ -251,29 +251,47 @@ function drawPixelBot(ctx, bot, tick, isSpeaking, isThinking, isSelected) {
   ctx.fillText(label, pillX + 11, pillY + 7.5);
 }
 
-function wrapLines(ctx, text, maxWidth, maxLines = 3) {
-  const words = String(text || '').trim().split(/\s+/);
+function wrapLines(ctx, text, maxWidth, maxLines = 4) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [''];
+
   const lines = [];
   let current = '';
+  let truncated = false;
 
-  for (const word of words) {
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
     const test = current ? `${current} ${word}` : word;
     if (ctx.measureText(test).width > maxWidth && current) {
+      if (lines.length === maxLines - 1) {
+        truncated = true;
+        break;
+      }
       lines.push(current);
       current = word;
-      if (lines.length === maxLines - 1) break;
     } else {
       current = test;
     }
   }
   if (current) lines.push(current);
-  if (lines.length === maxLines && words.join(' ').length > lines.join(' ').length + 2) {
-    lines[maxLines - 1] = `${lines[maxLines - 1].slice(0, -1)}…`;
+
+  if (truncated && lines.length > 0) {
+    let last = lines[lines.length - 1];
+    while (last.length > 3 && ctx.measureText(`${last}…`).width > maxWidth) {
+      last = last.slice(0, -1).trimEnd();
+    }
+    lines[lines.length - 1] = `${last}…`;
   }
   return lines;
 }
 
-function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick = 0) {
+function overlapArea(ax, ay, aw, ah, bx, by, bw, bh) {
+  const ox = Math.max(0, Math.min(ax + aw, bx + bw) - Math.max(ax, bx));
+  const oy = Math.max(0, Math.min(ay + ah, by + bh) - Math.max(ay, by));
+  return ox * oy;
+}
+
+function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick = 0, allBots = []) {
   const px = bot.x * TILE_SIZE + TILE_SIZE / 2;
   const py = bot.y * TILE_SIZE - 16;
 
@@ -282,7 +300,7 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
     ? `thinking${'.'.repeat((Math.floor(tick / 14) % 3) + 1)}`
     : text;
 
-  const lines = wrapLines(ctx, displayText, 215, 4);
+  const lines = wrapLines(ctx, displayText, 205, 4);
   const lineH = 13.5;
   const padX = 10;
   const padY = 6;
@@ -290,8 +308,39 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
   const bw = widest + padX * 2;
   const bh = lines.length * lineH + padY * 2;
 
-  const bx = Math.max(10, Math.min(CANVAS_WIDTH - bw - 10, px - bw / 2));
-  const by = Math.max(8, py - bh - 10);
+  const clampX = (x) => Math.max(10, Math.min(CANVAS_WIDTH - bw - 10, x));
+  const aboveY = Math.max(8, py - bh - 10);
+  const belowY = Math.min(CANVAS_HEIGHT - bh - 10, bot.y * TILE_SIZE + TILE_SIZE + 26);
+
+  // Pick a bubble anchor that minimizes overlapping other bots' heads/nametags
+  const others = allBots.filter((b) => b.id !== bot.id);
+  const candidates = [
+    { x: clampX(px - bw / 2), y: aboveY, tailBottom: true },
+    { x: clampX(px - 22), y: aboveY, tailBottom: true },
+    { x: clampX(px - bw + 22), y: aboveY, tailBottom: true },
+    { x: clampX(px - bw / 2), y: belowY, tailBottom: false },
+  ];
+
+  let best = candidates[0];
+  let bestScore = Infinity;
+  for (const cand of candidates) {
+    let score = 0;
+    for (const o of others) {
+      const ox = o.x * TILE_SIZE - 6;
+      const oy = o.y * TILE_SIZE - 18;
+      score += overlapArea(cand.x, cand.y, bw, bh, ox, oy, TILE_SIZE + 12, TILE_SIZE + 38);
+    }
+    // Mild preference for above-head centered bubble when overlap is tied
+    if (!cand.tailBottom) score += 250;
+    score += Math.abs(cand.x + bw / 2 - px) * 0.25;
+    if (score < bestScore) {
+      bestScore = score;
+      best = cand;
+    }
+  }
+
+  const bx = best.x;
+  const by = best.y;
 
   // Drop shadow
   drawRect(ctx, bx + 2, by + 3, bw, bh, 'rgba(0, 0, 0, 0.35)');
@@ -302,12 +351,18 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
   ctx.strokeRect(Math.round(bx), Math.round(by), Math.round(bw), Math.round(bh));
 
   // Pointer tail toward speaker
-  const tailX = Math.max(bx + 10, Math.min(bx + bw - 10, px));
+  const tailX = Math.max(bx + 12, Math.min(bx + bw - 12, px));
   ctx.fillStyle = isThinking ? '#1e293b' : '#f8fafc';
   ctx.beginPath();
-  ctx.moveTo(tailX - 5, by + bh);
-  ctx.lineTo(tailX + 5, by + bh);
-  ctx.lineTo(tailX, by + bh + 6);
+  if (best.tailBottom) {
+    ctx.moveTo(tailX - 5, by + bh);
+    ctx.lineTo(tailX + 5, by + bh);
+    ctx.lineTo(tailX, by + bh + 6);
+  } else {
+    ctx.moveTo(tailX - 5, by);
+    ctx.lineTo(tailX + 5, by);
+    ctx.lineTo(tailX, by - 6);
+  }
   ctx.closePath();
   ctx.fill();
 
@@ -334,9 +389,9 @@ export function renderLoungeFrame(ctx, state) {
   // Draw bubbles on top of all characters so nothing clips them
   for (const bot of sorted) {
     if (state.thinkingBotId === bot.id) {
-      drawSpeechBubble(ctx, bot, '', bot.color, true, state.tick);
+      drawSpeechBubble(ctx, bot, '', bot.color, true, state.tick, sorted);
     } else if (state.activeBubble && state.activeBubble.botId === bot.id && state.activeBubble.text) {
-      drawSpeechBubble(ctx, bot, state.activeBubble.text, bot.color, false, state.tick);
+      drawSpeechBubble(ctx, bot, state.activeBubble.text, bot.color, false, state.tick, sorted);
     }
   }
 }

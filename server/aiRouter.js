@@ -49,7 +49,7 @@ function compactHistory(messages, limit = 10) {
     .join('\n');
 }
 
-function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel) {
+function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel, lastIsUser, huddleRunning) {
   const roster = bots
     .map((b) => `- ${b.name} (${b.role}): ${b.personality}`)
     .join('\n');
@@ -58,21 +58,32 @@ function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel) {
     `You are ${speaker.name}, acting as "${speaker.role}" in a 2D pixel lounge called "${presetName || 'Multi-Agent Lounge'}".`,
     `Engine powering you: ${engineLabel}.`,
     `Personality & style: ${speaker.personality}`,
-    `Current topic: ${topic}`,
+    `Background room topic (optional context): ${topic}`,
     `Other participants in the room:\n${roster}`,
     '',
     'Rules:',
-    '- Reply in 1 to 3 concise, conversational sentences (max ~45 words) so it fits naturally in a pixel speech bubble and live group chat.',
-    '- React directly to the latest speaker or human message. Use @Name occasionally to hand off or challenge a specific teammate.',
+    '- Reply in 1 to 2 crisp, natural sentences (max ~35 words) so it fits cleanly inside a pixel speech bubble.',
+    lastIsUser
+      ? '- IMPORTANT: The human ("You") just spoke directly to the room. Reply directly and naturally to what they actually said! If they are just greeting you or asking a general question, answer them warmly and ask what they want to work on — do NOT force-inject the background room topic unless they asked about it.'
+      : '- React directly to the latest speaker and move the room topic forward. Use @Name occasionally to hand off to a teammate.',
+    !huddleRunning && lastIsUser
+      ? '- Address the human directly (do not end with an unanswered question to another bot).'
+      : '- Keep the team conversation collaborative and lively.',
     '- Do NOT use tools, do NOT inspect files, and do NOT prefix your reply with your own name or markdown headings.',
   ].join('\n');
 }
 
-async function callAntigravityCli({ agyBin, model, systemPrompt, historyText, topic }) {
-  const userTurn = historyText
-    ? `Recent room conversation:\n${historyText}\n\nRespond briefly in character to the latest message on "${topic}".`
-    : `Start the room discussion in character on the topic: "${topic}".`;
+function buildUserTurnPrompt({ historyText, topic, lastMsg }) {
+  if (!historyText) {
+    return `Start the room discussion in character on the topic: "${topic}".`;
+  }
+  if (lastMsg?.senderType === 'user') {
+    return `Recent room conversation:\n${historyText}\n\nThe human ("You") just said: "${lastMsg.text}"\nReply directly and naturally to them in character.`;
+  }
+  return `Recent room conversation:\n${historyText}\n\nRespond briefly in character to the latest message on "${topic}".`;
+}
 
+async function callAntigravityCli({ agyBin, model, systemPrompt, userTurn }) {
   const combinedPrompt = `${systemPrompt}\n\n---\n${userTurn}`;
 
   // Strip hive hook env vars so Munder Difflin's global agy-hook.cjs stays a no-op
@@ -110,7 +121,7 @@ async function callAntigravityCli({ agyBin, model, systemPrompt, historyText, to
   return text;
 }
 
-async function callGemini({ apiKey, model, systemPrompt, historyText, topic }) {
+async function callGemini({ apiKey, model, systemPrompt, userTurn }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15_000);
@@ -124,13 +135,7 @@ async function callGemini({ apiKey, model, systemPrompt, historyText, topic }) {
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text: historyText
-                  ? `Recent room conversation:\n${historyText}\n\nGive your next conversational response on the topic "${topic}".`
-                  : `Start the room discussion on the topic: "${topic}".`,
-              },
-            ],
+            parts: [{ text: userTurn }],
           },
         ],
         generationConfig: {
@@ -158,7 +163,7 @@ async function callGemini({ apiKey, model, systemPrompt, historyText, topic }) {
   }
 }
 
-async function callOllama({ baseUrl, model, systemPrompt, historyText, topic }) {
+async function callOllama({ baseUrl, model, systemPrompt, userTurn }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12_000);
   try {
@@ -171,12 +176,7 @@ async function callOllama({ baseUrl, model, systemPrompt, historyText, topic }) 
         stream: false,
         messages: [
           { role: 'system', content: systemPrompt },
-          {
-            role: 'user',
-            content: historyText
-              ? `Recent room conversation:\n${historyText}\n\nRespond briefly on "${topic}".`
-              : `Kick off the discussion on "${topic}".`,
-          },
+          { role: 'user', content: userTurn },
         ],
         options: { num_predict: 140, temperature: 0.8 },
       }),
@@ -321,9 +321,13 @@ export async function generateBotTurn({
   presetName,
   preferredProvider = 'auto',
   agyModel: requestedAgyModel,
+  huddleRunning = false,
   env,
 }) {
   const historyText = compactHistory(messages, 10);
+  const lastMsg = (messages ?? [])[Math.max(0, (messages ?? []).length - 1)];
+  const lastIsUser = lastMsg?.senderType === 'user';
+  const userTurn = buildUserTurnPrompt({ historyText, topic, lastMsg });
 
   const agyBin = resolveAgyBinary(env);
   const allowedAgy = new Set(AGY_MODEL_CHOICES.map((m) => m.id));
@@ -360,14 +364,15 @@ export async function generateBotTurn({
           bots,
           topic,
           presetName,
-          `Antigravity CLI (${agyModel})`
+          `Antigravity CLI (${agyModel})`,
+          lastIsUser,
+          huddleRunning
         );
         const text = await callAntigravityCli({
           agyBin,
           model: agyModel,
           systemPrompt,
-          historyText,
-          topic,
+          userTurn,
         });
         return { text, providerUsed: `agy · ${agyModel}`, fallbackReason };
       } catch (err) {
@@ -388,14 +393,15 @@ export async function generateBotTurn({
           bots,
           topic,
           presetName,
-          `Gemini API (${geminiModel})`
+          `Gemini API (${geminiModel})`,
+          lastIsUser,
+          huddleRunning
         );
         const text = await callGemini({
           apiKey: geminiKey,
           model: geminiModel,
           systemPrompt,
-          historyText,
-          topic,
+          userTurn,
         });
         return { text, providerUsed: `gemini · ${geminiModel}`, fallbackReason };
       } catch (err) {
@@ -411,14 +417,15 @@ export async function generateBotTurn({
           bots,
           topic,
           presetName,
-          `Local Ollama (${ollamaModel})`
+          `Local Ollama (${ollamaModel})`,
+          lastIsUser,
+          huddleRunning
         );
         const text = await callOllama({
           baseUrl: ollamaUrl,
           model: ollamaModel,
           systemPrompt,
-          historyText,
-          topic,
+          userTurn,
         });
         return { text, providerUsed: `ollama · ${ollamaModel}`, fallbackReason };
       } catch (err) {
