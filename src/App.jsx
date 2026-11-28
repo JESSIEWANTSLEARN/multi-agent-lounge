@@ -67,6 +67,7 @@ export default function App() {
   const [isRunning, setIsRunning] = useState(false);
   const [paceMs, setPaceMs] = useState(4500);
   const [replyMode, setReplyMode] = useState('single'); // 'single' | 'relay' | 'parallel'
+  const [includeRepoContext, setIncludeRepoContext] = useState(true);
   const [providerPref, setProviderPref] = useState('auto'); // 'auto' | 'antigravity' | 'gemini' | 'ollama' | 'demo'
   const [agyModel, setAgyModel] = useState('gemini-3.8-flash-low');
   const [sfxEnabled, setSfxEnabled] = useState(true);
@@ -286,6 +287,7 @@ export default function App() {
           preferredProvider: providerPref,
           agyModel,
           huddleRunning: isRunning,
+          includeRepoContext,
         }),
       });
       const data = await res.json();
@@ -315,7 +317,18 @@ export default function App() {
       if (data.fallbackReason) showToast(data.fallbackReason, 'warn');
       return updated;
     },
-    [topic, presetId, activePreset.name, providerPref, agyModel, isRunning, sfxEnabled, ttsEnabled, showToast]
+    [
+      topic,
+      presetId,
+      activePreset.name,
+      providerPref,
+      agyModel,
+      isRunning,
+      includeRepoContext,
+      sfxEnabled,
+      ttsEnabled,
+      showToast,
+    ]
   );
 
   const runGroupReply = useCallback(
@@ -340,6 +353,7 @@ export default function App() {
               presetName: activePreset.name,
               preferredProvider: providerPref,
               agyModel,
+              includeRepoContext,
             }),
           });
           const data = await res.json();
@@ -391,7 +405,18 @@ export default function App() {
         }
       }
     },
-    [mode, topic, presetId, activePreset.name, providerPref, agyModel, sfxEnabled, showToast, runSingleBotTurn]
+    [
+      mode,
+      topic,
+      presetId,
+      activePreset.name,
+      providerPref,
+      agyModel,
+      includeRepoContext,
+      sfxEnabled,
+      showToast,
+      runSingleBotTurn,
+    ]
   );
 
   // Autonomous conversation loop when Start Huddle is active
@@ -641,6 +666,79 @@ export default function App() {
     }
   };
 
+  const handleCoderOrchestrate = async (objectiveText) => {
+    try {
+      const res = await fetch('/api/coder/orchestrate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bots, objective: objectiveText }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Orchestrator failed');
+      if (data.agent?.id) setSelectedBotId(data.agent.id);
+      showToast(`${data.agent?.name || 'Lead'} is orchestrating and delegating via outbox/inbox!`, 'success');
+      await loadCoderSnapshot();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Orchestrator failed', 'error');
+    }
+  };
+
+  const handleCoderResetBreaker = async (botId) => {
+    try {
+      await fetch(`/api/coder/breaker/${encodeURIComponent(botId)}/reset`, { method: 'POST' });
+      showToast('Circuit breaker reset.', 'success');
+      await loadCoderSnapshot();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Breaker reset failed', 'error');
+    }
+  };
+
+  const handleCoderAnswerAsk = async (askId, answer) => {
+    try {
+      const res = await fetch('/api/coder/ask/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ askId, answer, bots }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Answer failed');
+      showToast('Decision recorded — waking agent!', 'success');
+      await loadCoderSnapshot();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to submit answer', 'error');
+    }
+  };
+
+  const handleCoderSaveBoard = async (board) => {
+    try {
+      const res = await fetch('/api/coder/board', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ board }),
+      });
+      if (!res.ok) throw new Error('Failed to save board.md');
+      showToast('Saved shared blackboard (board.md)!', 'success');
+      await loadCoderSnapshot();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Save failed', 'error');
+    }
+  };
+
+  const handleCoderSaveMemory = async (agentId, memory) => {
+    try {
+      const res = await fetch(`/api/coder/memory/${encodeURIComponent(agentId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memory }),
+      });
+      if (!res.ok) throw new Error('Failed to save memory.md');
+      showToast('Saved agent long-term memory.md!', 'success');
+      await loadCoderSnapshot();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Save failed', 'error');
+    }
+  };
+
   const handleSendHuddleToCodingTeam = async () => {
     const summaryLines = messages
       .filter((m) => m.provider !== 'system')
@@ -805,6 +903,7 @@ export default function App() {
           >
             <Cpu size={14} /> Coding Team
             {coderData?.activeCount > 0 && <span className="live-pill warn">{coderData.activeCount}</span>}
+            {coderData?.openAskCount > 0 && <span className="live-pill danger">{coderData.openAskCount}?</span>}
           </button>
           <button
             type="button"
@@ -1084,8 +1183,13 @@ export default function App() {
               onRunAgent={handleCoderRunAgent}
               onStopAgent={handleCoderStopAgent}
               onResetSession={handleCoderResetSession}
+              onResetBreaker={handleCoderResetBreaker}
+              onOrchestrate={handleCoderOrchestrate}
               onDispatchAll={handleCoderDispatchAll}
               onSendMessage={handleCoderSendMessage}
+              onAnswerAsk={handleCoderAnswerAsk}
+              onSaveBoard={handleCoderSaveBoard}
+              onSaveMemory={handleCoderSaveMemory}
               onDeleteTask={handleCoderDeleteTask}
               onExportObsidian={handleExportObsidian}
               obsidianAvailable={Boolean(config?.obsidianAvailable)}
@@ -1313,6 +1417,15 @@ export default function App() {
                       title="All bots run concurrently at the same time with simultaneous bubbles"
                     >
                       All · Parallel
+                    </button>
+                    <button
+                      type="button"
+                      className={`chip-btn ${includeRepoContext ? 'active-repo' : ''}`}
+                      onClick={() => setIncludeRepoContext((v) => !v)}
+                      title="Share active repo README/files + pasted public GitHub URLs with Huddle bots"
+                      style={{ marginLeft: 'auto' }}
+                    >
+                      Repo Context {includeRepoContext ? 'ON' : 'OFF'}
                     </button>
                   </div>
                 )}

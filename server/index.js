@@ -6,6 +6,7 @@ import express from 'express';
 import { AGY_MODEL_CHOICES, buildObsidianNote, generateBotTurn, resolveAgyBinary } from './aiRouter.js';
 import { dispatchPlanToHive, exportNoteToObsidian, readHiveSnapshot } from './hiveBridge.js';
 import { CodingTeamManager } from './agentRunner.js';
+import { buildLocalRepoContext, fetchGitHubUrlContext } from './repoContext.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -35,14 +36,36 @@ app.get('/api/config', (_req, res) => {
   });
 });
 
+async function resolveHuddleRepoContext({ includeRepoContext, messages, topic }) {
+  const parts = [];
+  if (includeRepoContext) {
+    const localCtx = await buildLocalRepoContext(codingTeam.config.projectRoot);
+    if (localCtx) parts.push(localCtx);
+  }
+  const ghCtx = await fetchGitHubUrlContext(messages, topic);
+  if (ghCtx) parts.push(ghCtx);
+  return parts.join('\n\n');
+}
+
 app.post('/api/chat/parallel', async (req, res) => {
   try {
-    const { speakers, bots, messages, topic, presetId, presetName, preferredProvider, agyModel } = req.body ?? {};
+    const {
+      speakers,
+      bots,
+      messages,
+      topic,
+      presetId,
+      presetName,
+      preferredProvider,
+      agyModel,
+      includeRepoContext = false,
+    } = req.body ?? {};
     if (!Array.isArray(speakers) || speakers.length === 0 || !Array.isArray(bots)) {
       res.status(400).json({ error: 'speakers and bots arrays are required' });
       return;
     }
 
+    const repoContext = await resolveHuddleRepoContext({ includeRepoContext, messages, topic });
     const targets = speakers.slice(0, 6);
     const settled = await Promise.allSettled(
       targets.map(async (speaker) => {
@@ -56,6 +79,7 @@ app.post('/api/chat/parallel', async (req, res) => {
           preferredProvider: typeof preferredProvider === 'string' ? preferredProvider : 'auto',
           agyModel: typeof agyModel === 'string' ? agyModel : undefined,
           huddleRunning: false,
+          repoContext,
           env: process.env,
         });
         return { speaker, ...result };
@@ -74,7 +98,7 @@ app.post('/api/chat/parallel', async (req, res) => {
       return;
     }
 
-    res.json({ replies });
+    res.json({ replies, repoContextUsed: Boolean(repoContext) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Parallel generation failed' });
   }
@@ -82,13 +106,24 @@ app.post('/api/chat/parallel', async (req, res) => {
 
 app.post('/api/chat/turn', async (req, res) => {
   try {
-    const { speaker, bots, messages, topic, presetId, presetName, preferredProvider, agyModel, huddleRunning } =
-      req.body ?? {};
+    const {
+      speaker,
+      bots,
+      messages,
+      topic,
+      presetId,
+      presetName,
+      preferredProvider,
+      agyModel,
+      huddleRunning,
+      includeRepoContext = false,
+    } = req.body ?? {};
     if (!speaker?.id || !speaker?.name || !Array.isArray(bots)) {
       res.status(400).json({ error: 'speaker and bots array are required' });
       return;
     }
 
+    const repoContext = await resolveHuddleRepoContext({ includeRepoContext, messages, topic });
     const result = await generateBotTurn({
       speaker,
       bots,
@@ -99,10 +134,11 @@ app.post('/api/chat/turn', async (req, res) => {
       preferredProvider: typeof preferredProvider === 'string' ? preferredProvider : 'auto',
       agyModel: typeof agyModel === 'string' ? agyModel : undefined,
       huddleRunning: Boolean(huddleRunning),
+      repoContext,
       env: process.env,
     });
 
-    res.json(result);
+    res.json({ ...result, repoContextUsed: Boolean(repoContext) });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Turn generation failed' });
   }
@@ -119,12 +155,62 @@ app.get('/api/coder/snapshot', async (_req, res) => {
 
 app.post('/api/coder/config', (req, res) => {
   try {
-    const { projectRoot, executionMode, model } = req.body ?? {};
-    const config = codingTeam.updateConfig({ projectRoot, executionMode, model });
+    const { projectRoot, executionMode, model, autoWakeOnMail } = req.body ?? {};
+    const config = codingTeam.updateConfig({ projectRoot, executionMode, model, autoWakeOnMail });
     res.json({ ok: true, config });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid workspace config' });
   }
+});
+
+app.post('/api/coder/orchestrate', (req, res) => {
+  try {
+    const { bots, objective } = req.body ?? {};
+    const result = codingTeam.askOrchestrator({ bots, objective });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Orchestrator launch failed' });
+  }
+});
+
+app.post('/api/coder/breaker/:id/reset', (req, res) => {
+  const result = codingTeam.resetBreaker(req.params.id);
+  res.json({ ok: true, ...result });
+});
+
+app.get('/api/coder/board', (_req, res) => {
+  res.json({ board: codingTeam.hive.readBoard() });
+});
+
+app.put('/api/coder/board', (req, res) => {
+  const { board } = req.body ?? {};
+  const saved = codingTeam.hive.writeBoard(board ?? '', 'human');
+  res.json({ ok: true, board: saved });
+});
+
+app.get('/api/coder/memory/:id', (req, res) => {
+  res.json({ agentId: req.params.id, memory: codingTeam.hive.readAgentMemory(req.params.id) });
+});
+
+app.put('/api/coder/memory/:id', (req, res) => {
+  const { memory } = req.body ?? {};
+  const saved = codingTeam.hive.writeAgentMemory(req.params.id, memory ?? '', 'human');
+  res.json({ ok: true, memory: saved });
+});
+
+app.post('/api/coder/ask/answer', (req, res) => {
+  try {
+    const { askId, answer, bots } = req.body ?? {};
+    const ask = codingTeam.answerHumanAsk({ askId, answer, bots });
+    res.json({ ok: true, ask });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to answer question' });
+  }
+});
+
+app.get('/api/coder/diff', async (_req, res) => {
+  const result = await codingTeam.readGitDiff();
+  res.json(result);
 });
 
 app.post('/api/coder/agents/:id/run', (req, res) => {

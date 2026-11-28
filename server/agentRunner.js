@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { AGY_MODEL_CHOICES, resolveAgyBinary } from './aiRouter.js';
+import { CircuitBreaker } from './breaker.js';
+import { HarnessHive, redactSecrets, safeReadJson, safeWriteJson } from './harnessHive.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -13,35 +14,10 @@ const LOUNGE_HIVE_DIR = path.resolve(__dirname, '..', '.lounge-hive');
 const VALID_MODES = new Set(['plan', 'accept-edits', 'auto']);
 const ALLOWED_MODELS = new Set(AGY_MODEL_CHOICES.map((m) => m.id));
 const MAX_LOGS_PER_AGENT = 180;
-const MAX_MESSAGES = 80;
-const MAX_TASKS = 60;
-
-function ensureDir(dir) {
-  fs.mkdirSync(dir, { recursive: true });
-}
-
-function safeReadJson(filePath, fallback) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
-  } catch {
-    return fallback;
-  }
-}
-
-function safeWriteJson(filePath, data) {
-  ensureDir(path.dirname(filePath));
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  fs.renameSync(tmp, filePath);
-}
+const MAX_TASKS = 80;
 
 function nowIso() {
   return new Date().toISOString();
-}
-
-function shortId(prefix = 'id') {
-  return `${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
 }
 
 function killProcessTree(proc) {
@@ -85,42 +61,69 @@ function extractStepDetail(stepUpdate) {
     }
   }
 
+  const hasError = state === 'ERROR' || Boolean(stepUpdate?.tool_info?.error);
+  const errorMessage = stepUpdate?.tool_info?.error?.message || '';
   const label = toolName || stepType || 'step';
   const textDelta = typeof stepUpdate?.text_delta === 'string' ? stepUpdate.text_delta : '';
-  return { label, state, paramHint, textDelta };
+  return { label, state, paramHint, textDelta, hasError, errorMessage };
 }
 
-function parseOutgoingMentions(text, knownBots, senderId) {
-  const routed = [];
-  if (!text || !Array.isArray(knownBots)) return routed;
+function parseDirectives(text, knownBots, senderId) {
+  const messages = [];
+  const memories = [];
+  const humanQuestions = [];
+  if (!text) return { messages, memories, humanQuestions };
+
   const lines = String(text).split(/\r?\n/);
   for (const rawLine of lines) {
-    const match = rawLine.match(/^\s*(?:MESSAGE|SEND|HANDOFF)\s+@([A-Za-z0-9._ -]{1,28}):\s*(.+)$/i);
-    if (!match) continue;
-    const targetName = match[1].trim().toLowerCase();
-    const body = match[2].trim();
-    const target = knownBots.find(
-      (b) => b.id !== senderId && (b.name.toLowerCase() === targetName || b.id.toLowerCase() === targetName)
-    );
-    if (target && body) {
-      routed.push({ toId: target.id, toName: target.name, body });
+    // Strip optional markdown list bullets, quotes, bold stars, or wrapping backticks
+    const normalized = rawLine
+      .trim()
+      .replace(/^(?:[-*+]\s+|\d+\.\s+|>\s*)+/, '')
+      .replace(/^`+|`+$/g, '')
+      .replace(/\*\*/g, '')
+      .trim();
+
+    const msgMatch = normalized.match(/^(?:MESSAGE|SEND|HANDOFF|DELEGATE)\s+@([A-Za-z0-9._ -]{1,28})\s*:\s*(.+)$/i);
+    if (msgMatch && Array.isArray(knownBots)) {
+      const targetKey = msgMatch[1].trim().toLowerCase();
+      const body = msgMatch[2].replace(/`+$/g, '').trim();
+      const target = knownBots.find(
+        (b) => b.id !== senderId && (b.name.toLowerCase() === targetKey || b.id.toLowerCase() === targetKey)
+      );
+      if (target && body) {
+        messages.push({ toBot: target, body });
+      }
+      continue;
+    }
+
+    const memMatch = normalized.match(/^REMEMBER\s*:\s*(.+)$/i);
+    if (memMatch && memMatch[1].trim()) {
+      memories.push(memMatch[1].replace(/`+$/g, '').trim());
+      continue;
+    }
+
+    const askMatch = normalized.match(/^ASK_HUMAN\s*:\s*(.+)$/i);
+    if (askMatch && askMatch[1].trim()) {
+      humanQuestions.push(askMatch[1].replace(/`+$/g, '').trim());
     }
   }
-  return routed;
+  return { messages, memories, humanQuestions };
 }
 
 export class CodingTeamManager {
   constructor(env = process.env) {
     this.env = env;
-    this.hiveDir = LOUNGE_HIVE_DIR;
+    this.hive = new HarnessHive(LOUNGE_HIVE_DIR);
+    this.breaker = new CircuitBreaker({
+      enabled: true,
+      hardStop: true,
+      repeatedToolLimit: 6,
+      errorStormLimit: 4,
+      tokenCapPerAgent: 250_000,
+    });
+    this.hiveDir = this.hive.hiveDir;
     this.statePath = path.join(this.hiveDir, 'state.json');
-    this.tasksPath = path.join(this.hiveDir, 'tasks.json');
-    this.logsDir = path.join(this.hiveDir, 'logs');
-    this.agentsDir = path.join(this.hiveDir, 'agents');
-
-    ensureDir(this.hiveDir);
-    ensureDir(this.logsDir);
-    ensureDir(this.agentsDir);
 
     const savedState = safeReadJson(this.statePath, {});
     const defaultProject = (env.PROJECT_ROOT || '').trim() || path.resolve(__dirname, '..');
@@ -138,8 +141,10 @@ export class CodingTeamManager {
       model: ALLOWED_MODELS.has(savedState?.config?.model)
         ? savedState.config.model
         : (env.AGY_MODEL || 'gemini-3.8-flash-low').trim(),
+      autoWakeOnMail: savedState?.config?.autoWakeOnMail ?? true,
     };
 
+    this.knownBots = [];
     this.agents = new Map();
     const savedAgents = savedState?.agents && typeof savedState.agents === 'object' ? savedState.agents : {};
     for (const [id, info] of Object.entries(savedAgents)) {
@@ -147,6 +152,7 @@ export class CodingTeamManager {
         id,
         name: info.name || id,
         role: info.role || 'Coding Agent',
+        isGod: Boolean(info.isGod),
         status: 'idle',
         conversationId: info.conversationId || null,
         workspaceForSession: info.workspaceForSession || null,
@@ -162,20 +168,25 @@ export class CodingTeamManager {
       });
     }
 
-    const savedTasks = safeReadJson(this.tasksPath, { tasks: [] });
-    this.tasks = Array.isArray(savedTasks?.tasks)
-      ? savedTasks.tasks.map((t) =>
-          t.status === 'working' ? { ...t, status: 'stopped', updatedAt: nowIso() } : t
-        )
-      : [];
-
-    this.activeProcesses = new Map(); // agentId -> { proc, taskId, inboxFile }
+    this.tasks = this.hive.readTasks().map((t) =>
+      t.status === 'working' ? { ...t, status: 'stopped', updatedAt: nowIso() } : t
+    );
+    this.asks = Array.isArray(savedState?.asks) ? savedState.asks.slice(-40) : [];
+    this.activeProcesses = new Map();
     this.taskCounter = this.tasks.reduce((max, t) => {
       const m = String(t.id || '').match(/(\d+)$/);
       return m ? Math.max(max, Number(m[1])) : max;
     }, 0);
 
     this.persist();
+
+    // Background Munder Difflin-style outbox -> inbox router loop
+    this.routerTimer = setInterval(() => {
+      this.tickRouter();
+    }, 2200);
+    if (typeof this.routerTimer.unref === 'function') {
+      this.routerTimer.unref();
+    }
   }
 
   persist() {
@@ -185,6 +196,7 @@ export class CodingTeamManager {
         id: a.id,
         name: a.name,
         role: a.role,
+        isGod: Boolean(a.isGod),
         conversationId: a.conversationId,
         workspaceForSession: a.workspaceForSession,
         lastTool: a.lastTool,
@@ -198,22 +210,41 @@ export class CodingTeamManager {
     safeWriteJson(this.statePath, {
       config: this.config,
       agents: serializedAgents,
+      asks: this.asks.slice(-40),
       updatedAt: nowIso(),
     });
-    safeWriteJson(this.tasksPath, {
-      tasks: this.tasks.slice(-MAX_TASKS),
-      updatedAt: nowIso(),
-    });
+    this.hive.writeTasks(this.tasks);
+    this.hive.syncRegistry(
+      [...this.agents.values()].map((a) => ({
+        ...a,
+        isRunning: this.activeProcesses.has(a.id),
+        breaker: this.breaker.getState(a.id),
+      })),
+      this.config.projectRoot
+    );
+  }
+
+  syncKnownBots(bots = []) {
+    if (!Array.isArray(bots) || bots.length === 0) return;
+    this.knownBots = bots.map((b, idx) => ({
+      ...b,
+      isGod: b.isGod ?? idx === 0,
+    }));
+    for (const b of this.knownBots) {
+      this.ensureAgent(b);
+    }
   }
 
   ensureAgent(bot) {
     const id = String(bot.id);
+    const isGod = Boolean(bot.isGod);
     let agent = this.agents.get(id);
     if (!agent) {
       agent = {
         id,
         name: bot.name || id,
         role: bot.role || 'Coding Agent',
+        isGod,
         status: 'idle',
         conversationId: null,
         workspaceForSession: null,
@@ -231,15 +262,16 @@ export class CodingTeamManager {
     } else {
       if (bot.name) agent.name = bot.name;
       if (bot.role) agent.role = bot.role;
+      if (bot.isGod !== undefined) agent.isGod = Boolean(bot.isGod);
     }
-    ensureDir(path.join(this.agentsDir, id, 'inbox', '.done'));
+    this.hive.ensureAgentWorkspace(agent, { cwd: this.config.projectRoot, isGod: agent.isGod });
     return agent;
   }
 
   appendLog(agentId, kind, text) {
     const agent = this.agents.get(agentId);
     if (!agent) return;
-    const clean = String(text || '').replace(/\r\n/g, '\n').trim();
+    const clean = redactSecrets(String(text || '').replace(/\r\n/g, '\n').trim());
     if (!clean) return;
     const entry = { ts: nowIso(), kind, text: clean.slice(0, 1200) };
     agent.logs.push(entry);
@@ -248,108 +280,122 @@ export class CodingTeamManager {
     }
     try {
       fs.appendFileSync(
-        path.join(this.logsDir, `${agentId}.log`),
+        path.join(this.hive.logsDir, `${agentId}.log`),
         `[${entry.ts}] (${kind}) ${entry.text}\n`,
         'utf8'
       );
     } catch {
-      // Non-fatal log write failure
+      // Non-fatal
     }
   }
 
-  writeInboxEnvelope({ fromId, fromName, toId, toName, act = 'request', subject, body, taskId = null }) {
-    const inboxDir = path.join(this.agentsDir, toId, 'inbox');
-    ensureDir(path.join(inboxDir, '.done'));
-    const stamp = nowIso().replace(/[:.]/g, '-');
-    const suffix = crypto.randomBytes(2).toString('hex');
-    const id = `${stamp}-${suffix}`;
-    const filePath = path.join(inboxDir, `${id}.json`);
-    const envelope = {
-      id,
-      from: fromId,
+  recordHumanAsk({ fromId, fromName, question, taskId = null }) {
+    const cleanQ = redactSecrets(String(question || '').trim());
+    if (!cleanQ) return null;
+    const ask = {
+      id: `ask-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      fromId,
       fromName: fromName || fromId,
-      to: toId,
-      toName: toName || toId,
-      act,
-      subject: String(subject || '').slice(0, 140),
-      body: String(body || '').trim(),
       taskId,
-      created_at: nowIso(),
+      q: cleanQ,
+      a: null,
+      askedAt: nowIso(),
+      answeredAt: null,
     };
-    fs.writeFileSync(filePath, JSON.stringify(envelope, null, 2), 'utf8');
-    return { envelope, filePath };
+    this.asks.unshift(ask);
+    this.asks = this.asks.slice(0, 40);
+    if (taskId) {
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (task) {
+        task.status = 'blocked';
+        task.humanQA = [...(task.humanQA || []), { id: ask.id, q: cleanQ, from: fromName, askedAt: ask.askedAt }];
+        task.updatedAt = nowIso();
+      }
+    }
+    this.hive.appendEvent({ type: 'human_ask', askId: ask.id, fromId, taskId, q: cleanQ.slice(0, 120) });
+    this.persist();
+    return ask;
   }
 
-  markInboxDone(filePath) {
-    if (!filePath || !fs.existsSync(filePath)) return;
-    try {
-      const doneDir = path.join(path.dirname(filePath), '.done');
-      ensureDir(doneDir);
-      fs.renameSync(filePath, path.join(doneDir, path.basename(filePath)));
-    } catch {
-      // Ignore rename race
-    }
-  }
+  answerHumanAsk({ askId, answer, bots = [] }) {
+    this.syncKnownBots(bots);
+    const ask = this.asks.find((a) => a.id === askId);
+    if (!ask) throw new Error('Ask Me item not found.');
+    const cleanA = String(answer || '').trim();
+    if (!cleanA) throw new Error('Answer cannot be empty.');
 
-  collectMessages() {
-    if (!fs.existsSync(this.agentsDir)) return [];
-    const items = [];
-    let folders = [];
-    try {
-      folders = fs
-        .readdirSync(this.agentsDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => d.name);
-    } catch {
-      return [];
-    }
-
-    for (const agentId of folders) {
-      const dirs = [
-        path.join(this.agentsDir, agentId, 'inbox'),
-        path.join(this.agentsDir, agentId, 'inbox', '.done'),
-      ];
-      for (const dir of dirs) {
-        if (!fs.existsSync(dir)) continue;
-        let files = [];
-        try {
-          files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).slice(-30);
-        } catch {
-          continue;
-        }
-        for (const file of files) {
-          const msg = safeReadJson(path.join(dir, file), null);
-          if (!msg?.id) continue;
-          const firstLine =
-            String(msg.body || '')
-              .split(/\r?\n/)
-              .map((l) => l.trim())
-              .find(Boolean) || '';
-          const summary = msg.subject || firstLine || '(empty)';
-          items.push({
-            id: msg.id,
-            fromId: msg.from || 'human',
-            fromName: msg.fromName || msg.from || 'You',
-            toId: msg.to || agentId,
-            toName: msg.toName || agentId,
-            act: msg.act || 'request',
-            subject: msg.subject || '',
-            body: msg.body || '',
-            snippet: summary.length > 76 ? `${summary.slice(0, 73)}…` : summary,
-            taskId: msg.taskId || null,
-            createdAt: msg.created_at || new Date(0).toISOString(),
-            isDone: dir.endsWith('.done'),
-          });
-        }
+    ask.a = cleanA;
+    ask.answeredAt = nowIso();
+    if (ask.taskId) {
+      const task = this.tasks.find((t) => t.id === ask.taskId);
+      if (task) {
+        task.humanQA = (task.humanQA || []).map((entry) =>
+          entry.id === askId || entry.q === ask.q ? { ...entry, a: cleanA, answeredAt: ask.answeredAt } : entry
+        );
+        if (task.status === 'blocked') task.status = 'todo';
+        task.updatedAt = nowIso();
       }
     }
 
-    return items
-      .sort((a, b) => String(a.createdAt).localeCompare(String(b.createdAt)))
-      .slice(-MAX_MESSAGES);
+    this.hive.appendEvent({ type: 'human_answered', askId, to: ask.fromId });
+    this.persist();
+
+    const targetBot =
+      this.knownBots.find((b) => b.id === ask.fromId) || this.agents.get(ask.fromId);
+    if (targetBot && !this.activeProcesses.has(targetBot.id)) {
+      this.startAgentTask({
+        bot: targetBot,
+        bots: this.knownBots,
+        title: `Human decision: ${ask.q.slice(0, 64)}`,
+        prompt: `You previously asked the Human Lead:\n"${ask.q}"\n\nHuman Lead's answer:\n${cleanA}\n\nProceed with this decision.`,
+        fromId: 'human',
+        fromName: 'You',
+      });
+    }
+    return ask;
   }
 
-  updateConfig({ projectRoot, executionMode, model }) {
+  tickRouter() {
+    const botsList =
+      this.knownBots.length > 0
+        ? this.knownBots
+        : [...this.agents.values()].map((a) => ({ id: a.id, name: a.name, role: a.role, isGod: a.isGod }));
+    if (botsList.length === 0) return;
+
+    this.hive.drainOutboxes(botsList, {
+      onEscalateHuman: (env) => {
+        this.recordHumanAsk({
+          fromId: env.from,
+          fromName: env.fromName,
+          question: env.subject ? `${env.subject}: ${env.body}` : env.body,
+          taskId: env.taskId,
+        });
+      },
+      onDeliver: (targetBot, env, deliveredPath) => {
+        const bState = this.breaker.getState(targetBot.id);
+        const shouldWake =
+          this.config.autoWakeOnMail &&
+          (env.requires_reply || env.act === 'request') &&
+          bState.level !== 'stopped' &&
+          !this.activeProcesses.has(targetBot.id);
+
+        if (shouldWake) {
+          this.startAgentTask({
+            bot: targetBot,
+            bots: botsList,
+            title: env.subject || `Inbox from ${env.fromName}`,
+            prompt: `Incoming ${env.act} from ${env.fromName} (hop ${env.hops}):\n\n${env.body}`,
+            fromId: env.from,
+            fromName: env.fromName,
+            existingInboxFile: deliveredPath,
+            existingEnvelope: env,
+          });
+        }
+      },
+    });
+  }
+
+  updateConfig({ projectRoot, executionMode, model, autoWakeOnMail }) {
     if (typeof projectRoot === 'string' && projectRoot.trim()) {
       const resolved = path.resolve(projectRoot.trim());
       if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
@@ -357,7 +403,6 @@ export class CodingTeamManager {
       }
       if (resolved !== this.config.projectRoot) {
         this.config.projectRoot = resolved;
-        // Workspace changed: clear old per-workspace conversation IDs so agents start clean in the new repo
         for (const a of this.agents.values()) {
           if (a.status !== 'working') {
             a.conversationId = null;
@@ -372,35 +417,59 @@ export class CodingTeamManager {
     if (typeof model === 'string' && ALLOWED_MODELS.has(model)) {
       this.config.model = model;
     }
+    if (typeof autoWakeOnMail === 'boolean') {
+      this.config.autoWakeOnMail = autoWakeOnMail;
+    }
     this.persist();
     return { ...this.config };
   }
 
-  buildCodingPrompt({ bot, bots, taskTitle, taskPrompt, executionMode }) {
+  buildCodingPrompt({ bot, bots, taskTitle, taskPrompt, executionMode, isOrchestratorTurn = false }) {
     const peers = (bots || [])
       .filter((b) => b.id !== bot.id)
-      .map((b) => `- ${b.name} (${b.role})`)
+      .map((b) => `- @${b.name} (id: ${b.id}, role: ${b.role})`)
       .join('\n');
+
+    const memory = this.hive.readAgentMemory(bot.id).slice(-1400).trim();
+    const board = this.hive.readBoard().slice(0, 1800).trim();
+    const outboxDir = path.join(this.hive.agentDir(bot.id), 'outbox');
 
     const modeRule =
       executionMode === 'plan'
-        ? 'MODE: READ-ONLY PLAN & REVIEW. Inspect files using read-only file tools (find_by_name, grep_search, view_file) rather than shell commands — do NOT modify files on disk. Give exact file paths, line numbers, and concrete patch recommendations.'
+        ? 'MODE: READ-ONLY PLAN & REVIEW. Do NOT edit project files on disk. Give exact file paths, concrete architecture/code recommendations, and concise findings.'
         : executionMode === 'accept-edits'
-          ? 'MODE: ACCEPT EDITS. Read and edit project files cleanly using file tools inside this repository. Keep changes minimal and focused.'
-          : 'MODE: FULL AUTO CODE & VERIFY. You may inspect files, make focused edits, and run build/lint/test commands inside this repository.';
+          ? 'MODE: ACCEPT EDITS. Read and edit project files cleanly inside this repository. Keep changes minimal and focused.'
+          : 'MODE: FULL AUTO CODE & VERIFY. Inspect real files, make focused edits, and run safe lint/build/test commands inside this repository.';
+
+    const orchestratorGuide = isOrchestratorTurn
+      ? [
+          'YOU ARE THE LEAD ORCHESTRATOR (isGod) FOR THIS FLOOR:',
+          '- Break the human lead\'s objective into clear, non-overlapping specialist tasks.',
+          '- Update the shared blackboard if editing is allowed, OR summarize the plan cleanly.',
+          '- To delegate work and wake teammates AUTOMATICALLY in parallel, include one line per teammate formatted EXACTLY as:',
+          '  DELEGATE @TeammateName: <concrete, self-contained task instructions for their slice>',
+          '- Only delegate to teammates who are actually needed.',
+        ].join('\n')
+      : '';
 
     return [
-      `You are ${bot.name} (${bot.role}), a concurrent coding agent in Multi-Agent Lounge.`,
+      `You are ${bot.name} (${bot.role})${bot.isGod ? ' [Lead Orchestrator]' : ''}, a concurrent coding agent in Multi-Agent Lounge.`,
       bot.personality ? `Working style: ${bot.personality}` : '',
       `Workspace root: ${this.config.projectRoot}`,
+      `Hive folder: ${this.hiveDir} (your outbox: ${outboxDir})`,
       modeRule,
-      peers ? `Teammates working concurrently on this repo:\n${peers}` : '',
+      orchestratorGuide,
+      peers ? `Teammates on this floor:\n${peers}` : '',
+      board ? `Shared Blackboard (board.md):\n${board}` : '',
+      memory ? `Your Long-Term Memory (memory.md):\n${memory}` : '',
       '',
-      'Mandatory safety & coordination rules:',
+      'Mandatory Hive & Safety Rules:',
       '- Stay strictly inside the workspace root. Never read or print secrets from .env files.',
-      '- NEVER run git push or force-reset history. Local edits/checks only.',
-      '- Be concise and concrete: list exact files inspected/changed, verification results, and any blockers.',
-      '- Optional inter-agent handoff: if you need to notify a teammate, include a single line formatted exactly as `MESSAGE @Name: your brief handoff note`.',
+      '- NEVER run git push or destructive git resets. Local edits and verification only.',
+      '- Be concise and concrete: list exact files inspected/changed and verification results.',
+      '- To save a durable takeaway to your memory.md, add a line: `REMEMBER: <short note>`',
+      '- To message/wake a teammate via the hive router, add a line: `MESSAGE @Name: <brief request/handoff>`',
+      '- If blocked on a critical human decision, add a line: `ASK_HUMAN: <your question>`',
       '',
       `Assigned Task: ${taskTitle}`,
       `Instructions:\n${taskPrompt}`,
@@ -409,7 +478,20 @@ export class CodingTeamManager {
       .join('\n');
   }
 
-  startAgentTask({ bot, bots = [], title, prompt, fromId = 'human', fromName = 'You', reuseSession = true }) {
+  startAgentTask({
+    bot,
+    bots = [],
+    title,
+    prompt,
+    fromId = 'human',
+    fromName = 'You',
+    reuseSession = true,
+    isOrchestratorTurn = false,
+    dependsOn = [],
+    existingInboxFile = null,
+    existingEnvelope = null,
+  }) {
+    this.syncKnownBots(bots);
     const agyBin = resolveAgyBinary(this.env);
     if (!agyBin) {
       throw new Error('Antigravity CLI (agy) was not found on this machine.');
@@ -419,6 +501,10 @@ export class CodingTeamManager {
     }
 
     const agent = this.ensureAgent(bot);
+    const bState = this.breaker.getState(agent.id);
+    if (bState.level === 'stopped') {
+      throw new Error(`${agent.name}'s circuit breaker is tripped (${bState.reason}). Reset it first.`);
+    }
     if (this.activeProcesses.has(agent.id)) {
       throw new Error(`${agent.name} is already working on a task. Stop it or wait for it to finish.`);
     }
@@ -439,6 +525,8 @@ export class CodingTeamManager {
       mode: this.config.executionMode,
       model: this.config.model,
       status: 'working',
+      dependsOn: Array.isArray(dependsOn) ? dependsOn : [],
+      humanQA: [],
       createdAt: nowIso(),
       updatedAt: nowIso(),
       resultSummary: '',
@@ -447,23 +535,29 @@ export class CodingTeamManager {
     this.tasks.push(task);
     if (this.tasks.length > MAX_TASKS) this.tasks = this.tasks.slice(-MAX_TASKS);
 
-    const { filePath: inboxFile } = this.writeInboxEnvelope({
-      fromId,
-      fromName,
-      toId: agent.id,
-      toName: agent.name,
-      act: 'request',
-      subject: `[${taskId}] ${cleanTitle}`,
-      body: cleanPrompt,
-      taskId,
-    });
+    let inboxFile = existingInboxFile;
+    let envelope = existingEnvelope;
+    if (!inboxFile) {
+      envelope = this.hive.createEnvelope({
+        fromId,
+        fromName,
+        toId: agent.id,
+        toName: agent.name,
+        act: 'request',
+        subject: `[${taskId}] ${cleanTitle}`,
+        body: cleanPrompt,
+        taskId,
+      });
+      inboxFile = this.hive.deliverToInbox(agent.id, envelope);
+    }
 
     const fullPrompt = this.buildCodingPrompt({
       bot: agent,
-      bots,
+      bots: this.knownBots.length ? this.knownBots : bots,
       taskTitle: `[${taskId}] ${cleanTitle}`,
       taskPrompt: cleanPrompt,
       executionMode: this.config.executionMode,
+      isOrchestratorTurn,
     });
 
     const args = [
@@ -478,7 +572,6 @@ export class CodingTeamManager {
     ];
 
     if (this.config.executionMode === 'auto') {
-      // Headless full-auto coding mode uses agy's documented non-interactive tool approval flag
       args.push('--dangerously-skip-permissions');
     } else {
       args.push('--mode', this.config.executionMode);
@@ -488,7 +581,6 @@ export class CodingTeamManager {
       args.push('--conversation', agent.conversationId);
     }
 
-    // Strip external Munder Difflin hook env vars so agy-hook.cjs stays isolated
     const cleanEnv = { ...process.env };
     delete cleanEnv.AGENT_ID;
     delete cleanEnv.HIVE_SOCK;
@@ -500,7 +592,12 @@ export class CodingTeamManager {
     agent.lastError = null;
     agent.startedAt = nowIso();
     agent.updatedAt = nowIso();
-    this.appendLog(agent.id, 'system', `Started ${taskId} [${this.config.executionMode} · ${this.config.model}] in ${this.config.projectRoot}`);
+    this.appendLog(
+      agent.id,
+      'system',
+      `Started ${taskId} [${this.config.executionMode} · ${this.config.model}] in ${this.config.projectRoot}`
+    );
+    this.hive.appendEvent({ type: 'task_started', taskId, agentId: agent.id, title: cleanTitle });
 
     const proc = spawn(agyBin, args, {
       cwd: this.config.projectRoot,
@@ -509,7 +606,14 @@ export class CodingTeamManager {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    this.activeProcesses.set(agent.id, { proc, taskId, inboxFile, stoppedByUser: false });
+    this.activeProcesses.set(agent.id, {
+      proc,
+      taskId,
+      inboxFile,
+      messageId: envelope?.id || null,
+      stoppedByUser: false,
+      stoppedByBreaker: false,
+    });
     this.persist();
 
     let stdoutBuf = '';
@@ -523,6 +627,18 @@ export class CodingTeamManager {
         this.appendLog(agent.id, 'output', lineTextBuf.trim());
       }
       lineTextBuf = '';
+    };
+
+    const enforceBreaker = (state) => {
+      if (state.level === 'stopped') {
+        const active = this.activeProcesses.get(agent.id);
+        if (active && !active.stoppedByBreaker) {
+          active.stoppedByBreaker = true;
+          this.appendLog(agent.id, 'error', `Circuit breaker tripped: ${state.reason}`);
+          this.hive.appendEvent({ type: 'breaker_stopped', agentId: agent.id, cause: state.cause, reason: state.reason });
+          killProcessTree(active.proc);
+        }
+      }
     };
 
     const handleLine = (line) => {
@@ -539,7 +655,7 @@ export class CodingTeamManager {
             agent.conversationId = evt.conversation_id;
             agent.workspaceForSession = this.config.projectRoot;
           }
-          agent.lastTool = `connected (${evt.init?.permission_mode || this.config.executionMode})`;
+          agent.lastTool = `connected (${this.config.executionMode})`;
           agent.updatedAt = nowIso();
           this.appendLog(
             agent.id,
@@ -549,7 +665,7 @@ export class CodingTeamManager {
           return;
         }
         if (evt.event === 'step_update' && evt.step_update) {
-          const { label, state, paramHint, textDelta } = extractStepDetail(evt.step_update);
+          const { label, state, paramHint, textDelta, hasError, errorMessage } = extractStepDetail(evt.step_update);
           if (label && label !== 'user_input') {
             agent.lastTool = state ? `${label} (${state.toLowerCase()})` : label;
             agent.updatedAt = nowIso();
@@ -557,9 +673,15 @@ export class CodingTeamManager {
               flushLineBuf();
               this.appendLog(
                 agent.id,
-                'tool',
+                hasError ? 'error' : 'tool',
                 `${label}${paramHint ? `: ${paramHint}` : ''}${state ? ` [${state}]` : ''}`
               );
+              if (state === 'ACTIVE') {
+                enforceBreaker(this.breaker.recordToolCall(agent.id, label, paramHint));
+              }
+              if (hasError) {
+                enforceBreaker(this.breaker.recordError(agent.id, errorMessage || label));
+              }
             }
           }
           if (textDelta) {
@@ -595,7 +717,10 @@ export class CodingTeamManager {
             this.appendLog(agent.id, 'error', deniedNotice);
           }
           const totalTok = Number(evt.result.usage?.total_tokens || 0);
-          if (totalTok > 0) agent.tokensUsed += totalTok;
+          if (totalTok > 0) {
+            agent.tokensUsed += totalTok;
+            this.breaker.recordTokens(agent.id, agent.tokensUsed);
+          }
           if (typeof evt.result.duration_seconds === 'number') {
             task.durationSec = Math.round(evt.result.duration_seconds * 10) / 10;
           }
@@ -629,23 +754,32 @@ export class CodingTeamManager {
 
     proc.on('error', (err) => {
       this.appendLog(agent.id, 'error', err.message);
+      enforceBreaker(this.breaker.recordError(agent.id, err.message));
     });
 
     proc.on('close', (code) => {
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       const active = this.activeProcesses.get(agent.id);
       this.activeProcesses.delete(agent.id);
-      this.markInboxDone(inboxFile);
+      this.hive.markInboxDone(inboxFile, agent.id, active?.messageId);
 
-      const summaryText = (finalResponse || streamedText || deniedNotice || '').trim();
+      const summaryText = redactSecrets((finalResponse || streamedText || deniedNotice || '').trim());
       const stopped = Boolean(active?.stoppedByUser);
+      const breakerStopped = Boolean(active?.stoppedByBreaker);
 
       agent.runsCount += 1;
       agent.currentTaskId = null;
       agent.startedAt = null;
       agent.updatedAt = nowIso();
 
-      if (stopped) {
+      if (breakerStopped) {
+        const bInfo = this.breaker.getState(agent.id);
+        agent.status = 'error';
+        agent.lastTool = 'breaker stopped';
+        agent.lastError = bInfo.reason;
+        task.status = 'stopped';
+        task.resultSummary = `Stopped by circuit breaker: ${bInfo.reason}`;
+      } else if (stopped) {
         agent.status = 'idle';
         agent.lastTool = 'stopped';
         task.status = 'stopped';
@@ -657,48 +791,100 @@ export class CodingTeamManager {
         task.status = 'done';
         task.resultSummary = summaryText.slice(0, 600) || 'Completed with no text output.';
 
-        // Write completion report to human/outbox log so Team Feed shows real agent reports
-        this.writeInboxEnvelope({
+        const reportEnv = this.hive.createEnvelope({
           fromId: agent.id,
           fromName: agent.name,
           toId: 'human',
           toName: 'You',
-          act: 'inform',
+          act: 'done',
           subject: `Done ${taskId}: ${cleanTitle}`,
           body: summaryText || 'Task completed.',
           taskId,
+          requiresReply: false,
         });
+        this.hive.deliverToInbox('human', reportEnv);
 
-        // Auto-route any explicit `MESSAGE @Teammate: ...` handoffs to peer inboxes
-        const mentions = parseOutgoingMentions(summaryText, bots, agent.id);
-        for (const m of mentions) {
-          this.writeInboxEnvelope({
+        const activeRoster = this.knownBots.length ? this.knownBots : bots;
+        const { messages, memories, humanQuestions } = parseDirectives(summaryText, activeRoster, agent.id);
+
+        for (const mem of memories) {
+          this.hive.appendAgentMemory(agent.id, mem);
+        }
+
+        for (const q of humanQuestions) {
+          this.recordHumanAsk({
             fromId: agent.id,
             fromName: agent.name,
-            toId: m.toId,
-            toName: m.toName,
-            act: 'inform',
-            subject: `Handoff from ${agent.name} (${taskId})`,
-            body: m.body,
+            question: q,
             taskId,
           });
         }
+
+        // Write parsed MESSAGE / DELEGATE directives to this agent's outbox so the router delivers & wakes peers
+        const outboxDir = path.join(this.hive.agentDir(agent.id), 'outbox');
+        for (const m of messages) {
+          const outEnv = this.hive.createEnvelope({
+            fromId: agent.id,
+            fromName: agent.name,
+            toId: m.toBot.id,
+            toName: m.toBot.name,
+            act: 'request',
+            subject: isOrchestratorTurn
+              ? `Delegated by ${agent.name} (${taskId})`
+              : `Handoff from ${agent.name} (${taskId})`,
+            body: m.body,
+            hops: Number(envelope?.hops || 0),
+            requiresReply: true,
+            taskId,
+          });
+          safeWriteJson(path.join(outboxDir, `${outEnv.id}.json`), outEnv);
+        }
+
+        this.hive.appendEvent({ type: 'task_done', taskId, agentId: agent.id, durationSec: task.durationSec });
       } else {
         agent.status = 'error';
         agent.lastTool = `exit ${code}`;
         agent.lastError = `Process exited with code ${code}`;
         task.status = 'failed';
         task.resultSummary = summaryText.slice(0, 400) || `Exited with code ${code}. Check terminal log.`;
+        this.hive.appendEvent({ type: 'task_failed', taskId, agentId: agent.id, code });
       }
 
       task.updatedAt = nowIso();
       this.persist();
+
+      // Immediately drain any outbox messages this agent wrote during its run!
+      setTimeout(() => this.tickRouter(), 150);
     });
 
     return { task, agent };
   }
 
+  askOrchestrator({ bots, objective, fromName = 'You' }) {
+    this.syncKnownBots(bots);
+    const cleanObjective = String(objective || '').trim();
+    if (!cleanObjective) throw new Error('Enter an objective for the Lead Orchestrator.');
+    const god = this.knownBots.find((b) => b.isGod) || this.knownBots[0];
+    if (!god) throw new Error('No Lead Orchestrator available in this room.');
+
+    // Update blackboard header cleanly with the new objective
+    const currentBoard = this.hive.readBoard();
+    const updatedBoard = `${currentBoard.trimEnd()}\n\n## Lead Objective (${nowIso().slice(0, 16).replace('T', ' ')})\n- ${cleanObjective}\n`;
+    this.hive.writeBoard(updatedBoard, 'human');
+
+    return this.startAgentTask({
+      bot: god,
+      bots: this.knownBots,
+      title: `Orchestrate: ${cleanObjective.slice(0, 82)}`,
+      prompt: cleanObjective,
+      fromId: 'human',
+      fromName,
+      isOrchestratorTurn: true,
+    });
+  }
+
   dispatchParallelTeam({ bots, objective, fromName = 'You' }) {
+    this.syncKnownBots(bots);
     const cleanObjective = String(objective || '').trim();
     if (!cleanObjective) throw new Error('Enter a coding objective to split across your team.');
     if (!Array.isArray(bots) || bots.length === 0) throw new Error('No agents available to dispatch.');
@@ -706,7 +892,7 @@ export class CodingTeamManager {
     const launched = [];
     const skipped = [];
 
-    for (const bot of bots) {
+    for (const bot of this.knownBots) {
       if (this.activeProcesses.has(bot.id)) {
         skipped.push({ id: bot.id, name: bot.name, reason: 'already working' });
         continue;
@@ -721,7 +907,7 @@ export class CodingTeamManager {
 
       const res = this.startAgentTask({
         bot,
-        bots,
+        bots: this.knownBots,
         title: `${bot.role}: ${cleanObjective.slice(0, 72)}`,
         prompt: roleSlice,
         fromId: 'human',
@@ -734,6 +920,7 @@ export class CodingTeamManager {
   }
 
   sendMessage({ fromId = 'human', fromName = 'You', toBot, bots = [], subject, body, autoWake = true }) {
+    this.syncKnownBots(bots);
     if (!toBot?.id) throw new Error('Recipient agent is required.');
     const cleanBody = String(body || '').trim();
     if (!cleanBody) throw new Error('Message body cannot be empty.');
@@ -742,7 +929,7 @@ export class CodingTeamManager {
     if (autoWake && !this.activeProcesses.has(toBot.id)) {
       return this.startAgentTask({
         bot: toBot,
-        bots,
+        bots: this.knownBots,
         title: cleanSubject,
         prompt: cleanBody,
         fromId,
@@ -750,7 +937,7 @@ export class CodingTeamManager {
       });
     }
 
-    const { envelope } = this.writeInboxEnvelope({
+    const envelope = this.hive.createEnvelope({
       fromId,
       fromName,
       toId: toBot.id,
@@ -759,6 +946,7 @@ export class CodingTeamManager {
       subject: cleanSubject,
       body: cleanBody,
     });
+    this.hive.deliverToInbox(toBot.id, envelope);
     return { queuedOnly: true, envelope };
   }
 
@@ -781,7 +969,20 @@ export class CodingTeamManager {
     agent.workspaceForSession = null;
     agent.lastTool = 'fresh session';
     agent.updatedAt = nowIso();
-    this.appendLog(agentId, 'system', 'Cleared persistent conversation ID (next task starts a fresh session).');
+    this.breaker.reset(agentId);
+    this.appendLog(agentId, 'system', 'Cleared persistent conversation ID and reset circuit breaker.');
+    this.persist();
+    return { reset: true };
+  }
+
+  resetBreaker(agentId) {
+    this.breaker.reset(agentId);
+    const agent = this.agents.get(agentId);
+    if (agent && agent.status === 'error') {
+      agent.status = 'idle';
+      agent.lastError = null;
+      agent.lastTool = 'breaker reset';
+    }
     this.persist();
     return { reset: true };
   }
@@ -818,7 +1019,7 @@ export class CodingTeamManager {
         .split(/\r?\n/)
         .map((l) => l.trimEnd())
         .filter(Boolean)
-        .slice(0, 25);
+        .slice(0, 30);
       return {
         isGitRepo: true,
         branch: String(branchOut || '').trim(),
@@ -829,27 +1030,52 @@ export class CodingTeamManager {
     }
   }
 
+  async readGitDiff() {
+    if (!this.config.projectRoot || !fs.existsSync(this.config.projectRoot)) {
+      return { ok: false, diff: '' };
+    }
+    try {
+      const { stdout } = await execFileAsync('git', ['diff', '--stat', '--patch', '--no-color'], {
+        cwd: this.config.projectRoot,
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 1024 * 1024,
+      });
+      return {
+        ok: true,
+        diff: redactSecrets(String(stdout || '').slice(0, 24_000)),
+      };
+    } catch (err) {
+      return { ok: false, diff: err instanceof Error ? err.message : 'Unable to read git diff' };
+    }
+  }
+
   async getSnapshot() {
     const git = await this.readGitSummary();
     const agents = [...this.agents.values()].map((a) => ({
       ...a,
       isRunning: this.activeProcesses.has(a.id),
+      breaker: this.breaker.getState(a.id),
+      memoryPreview: this.hive.readAgentMemory(a.id).slice(0, 400),
       logs: a.logs.slice(-80),
     }));
-    const messages = this.collectMessages();
+    const messages = this.hive.collectMessages();
+    const openAsks = this.asks.filter((a) => !a.a);
 
     return {
       agyAvailable: Boolean(resolveAgyBinary(this.env)),
       hiveDir: this.hiveDir,
       config: { ...this.config },
       git,
+      board: this.hive.readBoard(),
       agents,
       tasks: [...this.tasks].reverse(),
+      asks: this.asks,
+      openAskCount: openAsks.length,
       messages,
+      events: this.hive.readEvents(40).reverse(),
       activeCount: this.activeProcesses.size,
       updatedAt: nowIso(),
     };
   }
 }
-
-export { shortId };

@@ -49,7 +49,7 @@ function compactHistory(messages, limit = 10) {
     .join('\n');
 }
 
-function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel, lastIsUser, huddleRunning) {
+function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel, lastIsUser, huddleRunning, repoContext = '') {
   const roster = bots
     .map((b) => `- ${b.name} (${b.role}): ${b.personality}`)
     .join('\n');
@@ -60,17 +60,20 @@ function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel, lastIs
     `Personality & style: ${speaker.personality}`,
     `Background room topic (optional context): ${topic}`,
     `Other participants in the room:\n${roster}`,
+    repoContext ? `\nLive Repository Context (fetched by the Lounge harness for you to inspect):\n${repoContext}` : '',
     '',
     'Rules:',
-    '- Reply in 1 to 2 crisp, natural sentences (max ~35 words) so it fits cleanly inside a pixel speech bubble.',
+    '- Reply in 1 to 2 crisp, natural sentences (max ~38 words) so it fits cleanly inside a pixel speech bubble.',
     lastIsUser
-      ? '- IMPORTANT: The human ("You") just spoke directly to the room. Reply directly and naturally to what they actually said! If they are just greeting you or asking a general question, answer them warmly and ask what they want to work on — do NOT force-inject the background room topic unless they asked about it.'
+      ? '- IMPORTANT: The human ("You") just spoke directly to the room. Reply directly and naturally to what they actually said! If Live Repository Context is provided above, use those real facts directly instead of saying you cannot see the repo.'
       : '- React directly to the latest speaker and move the room topic forward. Use @Name occasionally to hand off to a teammate.',
     !huddleRunning && lastIsUser
       ? '- Address the human directly (do not end with an unanswered question to another bot).'
       : '- Keep the team conversation collaborative and lively.',
     '- Do NOT use tools, do NOT inspect files, and do NOT prefix your reply with your own name or markdown headings.',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 function buildUserTurnPrompt({ historyText, topic, lastMsg }) {
@@ -322,6 +325,7 @@ export async function generateBotTurn({
   preferredProvider = 'auto',
   agyModel: requestedAgyModel,
   huddleRunning = false,
+  repoContext = '',
   env,
 }) {
   const historyText = compactHistory(messages, 10);
@@ -366,7 +370,8 @@ export async function generateBotTurn({
           presetName,
           `Antigravity CLI (${agyModel})`,
           lastIsUser,
-          huddleRunning
+          huddleRunning,
+          repoContext
         );
         const text = await callAntigravityCli({
           agyBin,
@@ -395,7 +400,8 @@ export async function generateBotTurn({
           presetName,
           `Gemini API (${geminiModel})`,
           lastIsUser,
-          huddleRunning
+          huddleRunning,
+          repoContext
         );
         const text = await callGemini({
           apiKey: geminiKey,
@@ -419,7 +425,8 @@ export async function generateBotTurn({
           presetName,
           `Local Ollama (${ollamaModel})`,
           lastIsUser,
-          huddleRunning
+          huddleRunning,
+          repoContext
         );
         const text = await callOllama({
           baseUrl: ollamaUrl,

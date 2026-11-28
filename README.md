@@ -55,5 +55,7 @@ Open the Vite URL printed in your terminal (default `http://localhost:5175`).
 - `npm run build` — Builds the production frontend into `dist/`
 - `npm start` — Serves the built production app + API from Express
 
-## License
-MIT
+## License & Acknowledgements
+MIT.
+
+- Hive coordination architecture (`PROTOCOL.md`, `board.md` shared blackboard, per-agent `identity.md` / `memory.md`, FIPA-lite `outbox/` → `inbox/` routing with hop cap, Lead Orchestrator `isGod` delegation, **Ask Me** HITL queue, and runaway circuit breaker) adapted from [**Munder Difflin**](https://github.com/HarnessMD/munder-difflin) (MIT License) while preserving Multi-Agent Lounge's original 2D pixel lounge design and lightweight browser stack.
