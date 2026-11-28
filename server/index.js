@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { buildObsidianNote, generateBotTurn } from './aiRouter.js';
+import { AGY_MODEL_CHOICES, buildObsidianNote, generateBotTurn, resolveAgyBinary } from './aiRouter.js';
 import { dispatchPlanToHive, exportNoteToObsidian, readHiveSnapshot } from './hiveBridge.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -15,8 +15,12 @@ app.use(express.json({ limit: '1mb' }));
 app.get('/api/config', (_req, res) => {
   const hiveRoot = (process.env.HIVE_ROOT || '').trim();
   const obsidianVaultPath = (process.env.OBSIDIAN_VAULT_PATH || '').trim();
+  const agyBin = resolveAgyBinary(process.env);
 
   res.json({
+    agyAvailable: Boolean(agyBin),
+    agyModel: process.env.AGY_MODEL || 'gemini-3.8-flash-low',
+    agyModels: AGY_MODEL_CHOICES,
     geminiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
     geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
     ollamaConfigured: Boolean((process.env.OLLAMA_URL || '').trim()),
@@ -30,7 +34,7 @@ app.get('/api/config', (_req, res) => {
 
 app.post('/api/chat/turn', async (req, res) => {
   try {
-    const { speaker, bots, messages, topic, presetId, presetName, preferredProvider } = req.body ?? {};
+    const { speaker, bots, messages, topic, presetId, presetName, preferredProvider, agyModel } = req.body ?? {};
     if (!speaker?.id || !speaker?.name || !Array.isArray(bots)) {
       res.status(400).json({ error: 'speaker and bots array are required' });
       return;
@@ -44,6 +48,7 @@ app.post('/api/chat/turn', async (req, res) => {
       presetId: typeof presetId === 'string' ? presetId : 'creative-lounge',
       presetName: typeof presetName === 'string' ? presetName : 'Creative Dev Lounge',
       preferredProvider: typeof preferredProvider === 'string' ? preferredProvider : 'auto',
+      agyModel: typeof agyModel === 'string' ? agyModel : undefined,
       env: process.env,
     });
 

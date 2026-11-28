@@ -277,16 +277,16 @@ function drawSpeechBubble(ctx, bot, text, accentColor, isThinking = false, tick 
   const px = bot.x * TILE_SIZE + TILE_SIZE / 2;
   const py = bot.y * TILE_SIZE - 16;
 
-  ctx.font = '500 11px Inter, system-ui, sans-serif';
+  ctx.font = '600 10.5px Inter, system-ui, sans-serif';
   const displayText = isThinking
     ? `thinking${'.'.repeat((Math.floor(tick / 14) % 3) + 1)}`
     : text;
 
-  const lines = wrapLines(ctx, displayText, 180, 3);
-  const lineH = 14;
+  const lines = wrapLines(ctx, displayText, 215, 4);
+  const lineH = 13.5;
   const padX = 10;
-  const padY = 7;
-  const widest = Math.max(...lines.map((l) => ctx.measureText(l).width), 56);
+  const padY = 6;
+  const widest = Math.max(...lines.map((l) => ctx.measureText(l).width), 62);
   const bw = widest + padX * 2;
   const bh = lines.length * lineH + padY * 2;
 

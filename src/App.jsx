@@ -54,15 +54,16 @@ export default function App() {
       senderRole: 'Product Manager',
       senderType: 'bot',
       color: '#c084fc',
-      text: 'Welcome to the lounge! Hit Play to watch us brainstorm, switch presets for a CSP109 Defense Panel, or jump into chat below.',
+      text: 'Welcome to the lounge! Hit Start Huddle to watch us brainstorm, switch presets for a CSP109 Defense Panel, or jump into chat below.',
       time: formatTime(),
-      provider: 'demo',
+      provider: 'system',
     },
   ]);
 
   const [isRunning, setIsRunning] = useState(false);
-  const [paceMs, setPaceMs] = useState(3800);
-  const [providerPref, setProviderPref] = useState('auto'); // 'auto' | 'gemini' | 'ollama' | 'demo'
+  const [paceMs, setPaceMs] = useState(4500);
+  const [providerPref, setProviderPref] = useState('auto'); // 'auto' | 'antigravity' | 'gemini' | 'ollama' | 'demo'
+  const [agyModel, setAgyModel] = useState('gemini-3.8-flash-low');
   const [sfxEnabled, setSfxEnabled] = useState(true);
   const [ttsEnabled, setTtsEnabled] = useState(false);
   const [thinkingBotId, setThinkingBotId] = useState(null);
@@ -113,7 +114,10 @@ export default function App() {
     fetch('/api/config')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
-        if (data) setConfig(data);
+        if (data) {
+          setConfig(data);
+          if (data.agyModel) setAgyModel(data.agyModel);
+        }
       })
       .catch(() => {});
   }, []);
@@ -210,6 +214,7 @@ export default function App() {
           presetId,
           presetName: activePreset.name,
           preferredProvider: providerPref,
+          agyModel,
         }),
       });
       const data = await res.json();
@@ -242,7 +247,7 @@ export default function App() {
       setThinkingBotId(null);
       turnInFlightRef.current = false;
     }
-  }, [mode, topic, presetId, activePreset.name, providerPref, sfxEnabled, ttsEnabled, showToast]);
+  }, [mode, topic, presetId, activePreset.name, providerPref, agyModel, sfxEnabled, ttsEnabled, showToast]);
 
   // Autonomous conversation loop when Play is active
   useEffect(() => {
@@ -496,15 +501,40 @@ export default function App() {
                 value={providerPref}
                 onChange={(e) => setProviderPref(e.target.value)}
                 aria-label="AI Provider"
-                title="Auto uses Gemini when GEMINI_API_KEY is set in .env, otherwise Demo Mode"
+                title="Auto uses your signed-in Antigravity CLI (agy) first, then Gemini API, then Demo Mode"
               >
                 <option value="auto">
-                  Auto ({config?.geminiConfigured ? 'Gemini + Fallback' : 'Demo Mode'})
+                  Auto (
+                  {config?.agyAvailable
+                    ? 'Antigravity agy'
+                    : config?.geminiConfigured
+                      ? 'Gemini API'
+                      : 'Demo Mode'}
+                  )
                 </option>
+                <option value="antigravity">Antigravity CLI (agy)</option>
                 <option value="gemini">Gemini API</option>
                 <option value="ollama">Local Ollama</option>
                 <option value="demo">Demo Mode (Zero Key)</option>
               </select>
+
+              {(providerPref === 'auto' || providerPref === 'antigravity') &&
+                config?.agyAvailable &&
+                config?.agyModels?.length > 0 && (
+                  <select
+                    className="select-input"
+                    value={agyModel}
+                    onChange={(e) => setAgyModel(e.target.value)}
+                    aria-label="Antigravity Model"
+                    title="Choose which Antigravity CLI model powers bot replies"
+                  >
+                    {config.agyModels.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
             </>
           )}
 
@@ -579,9 +609,9 @@ export default function App() {
                     onChange={(e) => setPaceMs(Number(e.target.value))}
                     className="select-input compact"
                   >
-                    <option value={6000}>Chill (6s)</option>
-                    <option value={3800}>Normal (3.8s)</option>
-                    <option value={2200}>Fast (2.2s)</option>
+                    <option value={6500}>Chill (6.5s)</option>
+                    <option value={4500}>Normal (4.5s)</option>
+                    <option value={2500}>Fast (2.5s)</option>
                   </select>
                 </label>
 

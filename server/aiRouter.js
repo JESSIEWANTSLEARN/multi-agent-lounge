@@ -1,8 +1,45 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export const AGY_MODEL_CHOICES = [
+  { id: 'gemini-3.8-flash-low', label: 'Gemini 3.8 Flash (Low · Fast)' },
+  { id: 'gemini-3.8-flash-medium', label: 'Gemini 3.8 Flash (Medium)' },
+  { id: 'gemini-4-argon-low', label: 'Gemini 4 Argon (Low)' },
+  { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+  { id: 'gemini-4-neon-medium', label: 'Gemini 4 Neon (Medium)' },
+];
+
+export function resolveAgyBinary(env = process.env) {
+  const configured = (env.AGY_BIN || '').trim();
+  if (configured && fs.existsSync(configured)) return configured;
+
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'agy', 'bin', 'agy.exe'),
+          path.join(os.homedir(), '.local', 'bin', 'agy.exe'),
+        ]
+      : [
+          path.join(os.homedir(), '.local', 'bin', 'agy'),
+          '/usr/local/bin/agy',
+        ];
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
 /**
  * Multi-provider AI router with automatic quota/availability fallback:
- *   preferred ('gemini' | 'ollama' | 'demo') -> fallback chain -> 'demo'
+ *   auto: Antigravity CLI (agy) -> Gemini API -> Demo Mode
  *
- * Keeps prompts compact (~400-1000 tokens) so bots converse quickly and cheaply.
+ * Keeps prompts compact so bots converse quickly and stay readable in speech bubbles.
  */
 
 function compactHistory(messages, limit = 10) {
@@ -12,13 +49,14 @@ function compactHistory(messages, limit = 10) {
     .join('\n');
 }
 
-function buildSystemPrompt(speaker, bots, topic, presetName) {
+function buildSystemPrompt(speaker, bots, topic, presetName, engineLabel) {
   const roster = bots
     .map((b) => `- ${b.name} (${b.role}): ${b.personality}`)
     .join('\n');
 
   return [
     `You are ${speaker.name}, acting as "${speaker.role}" in a 2D pixel lounge called "${presetName || 'Multi-Agent Lounge'}".`,
+    `Engine powering you: ${engineLabel}.`,
     `Personality & style: ${speaker.personality}`,
     `Current topic: ${topic}`,
     `Other participants in the room:\n${roster}`,
@@ -26,8 +64,50 @@ function buildSystemPrompt(speaker, bots, topic, presetName) {
     'Rules:',
     '- Reply in 1 to 3 concise, conversational sentences (max ~45 words) so it fits naturally in a pixel speech bubble and live group chat.',
     '- React directly to the latest speaker or human message. Use @Name occasionally to hand off or challenge a specific teammate.',
-    '- Stay specific, practical, and in-character. Do not prefix your reply with your own name or quotation marks.',
+    '- Do NOT use tools, do NOT inspect files, and do NOT prefix your reply with your own name or markdown headings.',
   ].join('\n');
+}
+
+async function callAntigravityCli({ agyBin, model, systemPrompt, historyText, topic }) {
+  const userTurn = historyText
+    ? `Recent room conversation:\n${historyText}\n\nRespond briefly in character to the latest message on "${topic}".`
+    : `Start the room discussion in character on the topic: "${topic}".`;
+
+  const combinedPrompt = `${systemPrompt}\n\n---\n${userTurn}`;
+
+  // Strip hive hook env vars so Munder Difflin's global agy-hook.cjs stays a no-op
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.AGENT_ID;
+  delete cleanEnv.HIVE_SOCK;
+  delete cleanEnv.HIVE_ROOT;
+
+  const args = [
+    '-p',
+    combinedPrompt,
+    '--disable-slash-commands',
+    '--output-format',
+    'text',
+    '--print-timeout',
+    '30s',
+  ];
+  if (model) {
+    args.push('--model', model);
+  }
+
+  const { stdout } = await execFileAsync(agyBin, args, {
+    cwd: os.tmpdir(),
+    env: cleanEnv,
+    windowsHide: true,
+    timeout: 35_000,
+    maxBuffer: 512 * 1024,
+  });
+
+  const text = String(stdout || '')
+    .replace(/\r\n/g, '\n')
+    .trim();
+
+  if (!text) throw new Error('Antigravity CLI returned an empty response');
+  return text;
 }
 
 async function callGemini({ apiKey, model, systemPrompt, historyText, topic }) {
@@ -199,7 +279,6 @@ function generateDemoReply({ speaker, bots, messages, topic, presetId }) {
     return exLines[turnIdx % exLines.length];
   }
 
-  // Default: Creative Dev Lounge
   const role = speaker.role.toLowerCase();
   if (role.includes('product') || role.includes('pm')) {
     const lines = [
@@ -227,7 +306,7 @@ function generateDemoReply({ speaker, bots, messages, topic, presetId }) {
   }
   const qaLines = [
     `Checking edge cases on "${shortTopic}": what happens if the user has no API key yet, or if a model hits a 429 credit limit mid-conversation?`,
-    `If Demo Mode works out of the box and Gemini falls back cleanly on errors, the app will never look frozen during a live demo!`,
+    `If Demo Mode works out of the box and Antigravity falls back cleanly on errors, the app will never look frozen during a live demo!`,
     `@${peer?.name ?? 'Nova'}, I'd also verify keyboard accessibility and clean error banners before we ship v0.1 to GitHub.`,
   ];
   return qaLines[turnIdx % qaLines.length];
@@ -241,10 +320,15 @@ export async function generateBotTurn({
   presetId,
   presetName,
   preferredProvider = 'auto',
+  agyModel: requestedAgyModel,
   env,
 }) {
-  const systemPrompt = buildSystemPrompt(speaker, bots, topic, presetName);
   const historyText = compactHistory(messages, 10);
+
+  const agyBin = resolveAgyBinary(env);
+  const allowedAgy = new Set(AGY_MODEL_CHOICES.map((m) => m.id));
+  const defaultAgyModel = (env.AGY_MODEL || 'gemini-3.8-flash-low').trim();
+  const agyModel = requestedAgyModel && allowedAgy.has(requestedAgyModel) ? requestedAgyModel : defaultAgyModel;
 
   const geminiKey = (env.GEMINI_API_KEY || '').trim();
   const geminiModel = (env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
@@ -255,12 +339,42 @@ export async function generateBotTurn({
     preferredProvider === 'demo'
       ? ['demo']
       : preferredProvider === 'ollama'
-        ? ['ollama', 'gemini', 'demo']
-        : ['gemini', 'ollama', 'demo'];
+        ? ['ollama', 'antigravity', 'gemini', 'demo']
+        : preferredProvider === 'gemini'
+          ? ['gemini', 'antigravity', 'demo']
+          : ['antigravity', 'gemini', 'demo'];
 
   let fallbackReason = null;
 
   for (const provider of order) {
+    if (provider === 'antigravity') {
+      if (!agyBin) {
+        if (preferredProvider === 'antigravity') {
+          fallbackReason = 'Antigravity CLI (agy) not found — fell back automatically';
+        }
+        continue;
+      }
+      try {
+        const systemPrompt = buildSystemPrompt(
+          speaker,
+          bots,
+          topic,
+          presetName,
+          `Antigravity CLI (${agyModel})`
+        );
+        const text = await callAntigravityCli({
+          agyBin,
+          model: agyModel,
+          systemPrompt,
+          historyText,
+          topic,
+        });
+        return { text, providerUsed: `agy · ${agyModel}`, fallbackReason };
+      } catch (err) {
+        fallbackReason = `Antigravity CLI fallback (${err.message.slice(0, 90)})`;
+      }
+    }
+
     if (provider === 'gemini') {
       if (!geminiKey) {
         if (preferredProvider === 'gemini') {
@@ -269,6 +383,13 @@ export async function generateBotTurn({
         continue;
       }
       try {
+        const systemPrompt = buildSystemPrompt(
+          speaker,
+          bots,
+          topic,
+          presetName,
+          `Gemini API (${geminiModel})`
+        );
         const text = await callGemini({
           apiKey: geminiKey,
           model: geminiModel,
@@ -276,7 +397,7 @@ export async function generateBotTurn({
           historyText,
           topic,
         });
-        return { text, providerUsed: `gemini (${geminiModel})`, fallbackReason };
+        return { text, providerUsed: `gemini · ${geminiModel}`, fallbackReason };
       } catch (err) {
         fallbackReason = `${err.message} — auto-fallback active`;
       }
@@ -284,12 +405,14 @@ export async function generateBotTurn({
 
     if (provider === 'ollama') {
       if (!ollamaUrl) continue;
-      if (preferredProvider === 'auto' && !geminiKey) {
-        // In auto mode with no Gemini key, only try Ollama if explicitly requested
-        // to avoid waiting on connection timeouts when Ollama isn't installed.
-        continue;
-      }
       try {
+        const systemPrompt = buildSystemPrompt(
+          speaker,
+          bots,
+          topic,
+          presetName,
+          `Local Ollama (${ollamaModel})`
+        );
         const text = await callOllama({
           baseUrl: ollamaUrl,
           model: ollamaModel,
@@ -297,11 +420,11 @@ export async function generateBotTurn({
           historyText,
           topic,
         });
-        return { text, providerUsed: `ollama (${ollamaModel})`, fallbackReason };
+        return { text, providerUsed: `ollama · ${ollamaModel}`, fallbackReason };
       } catch (err) {
         fallbackReason = fallbackReason
           ? `${fallbackReason}; Ollama unavailable`
-          : `Ollama unreachable (${err.message}) — fell back to Demo Mode`;
+          : `Ollama unreachable (${err.message}) — fell back`;
       }
     }
 

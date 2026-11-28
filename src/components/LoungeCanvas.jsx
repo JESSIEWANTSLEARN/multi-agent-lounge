@@ -159,10 +159,21 @@ export function LoungeCanvas({
     const canvas = canvasRef.current;
     if (!canvas || !onSelectBot) return;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = CANVAS_WIDTH / rect.width;
-    const scaleY = CANVAS_HEIGHT / rect.height;
-    const cx = (e.clientX - rect.left) * scaleX;
-    const cy = (e.clientY - rect.top) * scaleY;
+    const canvasAspect = CANVAS_WIDTH / CANVAS_HEIGHT;
+    const boxAspect = rect.width / rect.height;
+    let drawW = rect.width;
+    let drawH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (boxAspect > canvasAspect) {
+      drawW = rect.height * canvasAspect;
+      offsetX = (rect.width - drawW) / 2;
+    } else {
+      drawH = rect.width / canvasAspect;
+      offsetY = (rect.height - drawH) / 2;
+    }
+    const cx = ((e.clientX - rect.left - offsetX) / drawW) * CANVAS_WIDTH;
+    const cy = ((e.clientY - rect.top - offsetY) / drawH) * CANVAS_HEIGHT;
 
     let closest = null;
     let minDist = 30;
